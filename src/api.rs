@@ -1,0 +1,554 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// Copyright (C) 2026 Pasquale Nicola Popolizio
+//! Client for the vkllm server, which speaks the Ollama HTTP API.
+//!
+//! Only the endpoints the app needs are covered: `/api/tags` to list models
+//! and `/api/chat` for streamed chat. Image generation (flux2-klein,
+//! z-image-turbo) and tool calls are added in later slices.
+
+use crate::tools::ToolCall;
+use futures::{Stream, StreamExt};
+use serde::{Deserialize, Serialize};
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum Role {
+    System,
+    User,
+    Assistant,
+    Tool,
+}
+
+/// A file the user attached to a message.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "lowercase")]
+pub enum Attachment {
+    /// An image, sent to vision models as base64.
+    Image { name: String, data: String },
+    /// A text file, sent inline with the message.
+    File { name: String, text: String },
+}
+
+impl Attachment {
+    pub fn name(&self) -> &str {
+        match self {
+            Attachment::Image { name, .. } | Attachment::File { name, .. } => name,
+        }
+    }
+
+    /// A web page the user added (see `web::Page::for_model`).
+    pub fn is_web_page(&self) -> bool {
+        matches!(self, Attachment::File { text, .. } if text.starts_with("Source: http"))
+    }
+}
+
+/// One message in a chat, as the app stores it.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ChatMessage {
+    pub role: Role,
+    pub content: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub attachments: Vec<Attachment>,
+    /// Tools the assistant asked to run in this message.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tool_calls: Vec<ToolCall>,
+    /// For `Role::Tool` messages, which tool produced this output.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tool_name: Option<String>,
+}
+
+impl ChatMessage {
+    pub fn user(content: impl Into<String>, attachments: Vec<Attachment>) -> Self {
+        Self { role: Role::User, content: content.into(), attachments, tool_calls: Vec::new(), tool_name: None }
+    }
+
+    pub fn assistant(content: impl Into<String>) -> Self {
+        Self {
+            role: Role::Assistant,
+            content: content.into(),
+            attachments: Vec::new(),
+            tool_calls: Vec::new(),
+            tool_name: None,
+        }
+    }
+
+    pub fn tool_result(tool_name: impl Into<String>, output: impl Into<String>) -> Self {
+        Self {
+            role: Role::Tool,
+            content: output.into(),
+            attachments: Vec::new(),
+            tool_calls: Vec::new(),
+            tool_name: Some(tool_name.into()),
+        }
+    }
+
+    fn system(content: String) -> Self {
+        Self { role: Role::System, content, attachments: Vec::new(), tool_calls: Vec::new(), tool_name: None }
+    }
+
+    /// The message in the shape `/api/chat` expects: images go in `images`
+    /// and text files are appended to the content.
+    fn to_wire(&self) -> WireMessage<'_> {
+        let mut content = self.content.clone();
+        let mut images = Vec::new();
+        for attachment in &self.attachments {
+            match attachment {
+                // Generated images on assistant messages stay out of the
+                // history; models only accept images from the user.
+                Attachment::Image { data, .. } if self.role == Role::User => images.push(data.as_str()),
+                Attachment::Image { .. } => {}
+                Attachment::File { name, text } => {
+                    content.push_str(&format!("\n\n<file name=\"{name}\">\n{text}\n</file>"));
+                }
+            }
+        }
+        WireMessage { role: &self.role, content, images, tool_calls: &self.tool_calls, tool_name: self.tool_name.as_deref() }
+    }
+}
+
+/// The note added to the latest user message when tools are offered.
+pub fn tool_reminder(definitions: &serde_json::Value) -> String {
+    let names: Vec<&str> = definitions
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|d| d.pointer("/function/name").and_then(serde_json::Value::as_str))
+        .collect();
+    if names.is_empty() {
+        return String::new();
+    }
+    format!(
+        "\n\n(Note from the chat app: in this chat you can call these tools: {}. Use them when they help answer.)",
+        names.join(", ")
+    )
+}
+
+#[derive(Serialize)]
+struct WireMessage<'a> {
+    role: &'a Role,
+    content: String,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    images: Vec<&'a str>,
+    #[serde(skip_serializing_if = "<[ToolCall]>::is_empty")]
+    tool_calls: &'a [ToolCall],
+    #[serde(skip_serializing_if = "Option::is_none")]
+    tool_name: Option<&'a str>,
+}
+
+/// What a model is for, from `/api/show` capabilities.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ModelKind {
+    Chat,
+    /// Text-to-image, like flux2-klein and z-image-turbo.
+    Image,
+    Embedding,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct ModelInfo {
+    pub name: String,
+    pub kind: ModelKind,
+}
+
+impl std::fmt::Display for ModelInfo {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self.kind {
+            ModelKind::Image => write!(f, "{}  (image)", self.name),
+            _ => write!(f, "{}", self.name),
+        }
+    }
+}
+
+impl ModelKind {
+    /// Reads `/api/show` capabilities, falling back to the model's name when
+    /// the server doesn't report any.
+    fn detect(name: &str, capabilities: Option<&[String]>) -> Self {
+        if let Some(caps) = capabilities.filter(|c| !c.is_empty()) {
+            if caps.iter().any(|c| c == "image") {
+                return ModelKind::Image;
+            }
+            if caps.iter().any(|c| c == "embedding") && !caps.iter().any(|c| c == "completion") {
+                return ModelKind::Embedding;
+            }
+            return ModelKind::Chat;
+        }
+        let lower = name.to_ascii_lowercase();
+        if ["flux", "z-image", "stable-diffusion", "sdxl"].iter().any(|k| lower.contains(k)) {
+            ModelKind::Image
+        } else if lower.contains("embed") {
+            ModelKind::Embedding
+        } else {
+            ModelKind::Chat
+        }
+    }
+}
+
+/// Settings for an image generation request. `None` uses the server default.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct ImageOptions {
+    pub width: Option<u32>,
+    pub height: Option<u32>,
+    pub steps: Option<u32>,
+}
+
+#[derive(Debug, Clone)]
+pub struct Client {
+    base: String,
+    http: reqwest::Client,
+}
+
+/// Something that came back from a streamed chat.
+#[derive(Debug, Clone)]
+pub enum ChatEvent {
+    /// More text for the assistant's reply.
+    Delta(String),
+    /// The assistant wants to run tools.
+    ToolCalls(Vec<ToolCall>),
+    /// Image generation finished step `completed` of `total`.
+    ImageProgress { completed: u32, total: u32 },
+    /// A generated image, base64-encoded PNG.
+    Image(String),
+    /// The reply is complete.
+    Done,
+    /// The request failed; the reply ends here.
+    Error(String),
+}
+
+#[derive(Deserialize)]
+struct TagsResponse {
+    #[serde(default)]
+    models: Vec<ModelEntry>,
+}
+
+#[derive(Deserialize)]
+struct ModelEntry {
+    name: String,
+}
+
+#[derive(Serialize)]
+struct ChatRequest<'a> {
+    model: &'a str,
+    messages: Vec<WireMessage<'a>>,
+    stream: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    tools: Option<&'a serde_json::Value>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    options: Option<serde_json::Value>,
+}
+
+#[derive(Deserialize)]
+struct ChatChunk {
+    #[serde(default)]
+    message: Option<ChunkMessage>,
+    #[serde(default)]
+    image: Option<String>,
+    #[serde(default)]
+    completed: Option<u32>,
+    #[serde(default)]
+    total: Option<u32>,
+    #[serde(default)]
+    done: bool,
+    #[serde(default)]
+    error: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct ChunkMessage {
+    #[serde(default)]
+    content: String,
+    #[serde(default)]
+    tool_calls: Vec<ToolCall>,
+}
+
+/// Turns what the user typed into a base URL: adds `http://` when no scheme
+/// is given and drops trailing slashes.
+pub fn normalize_address(address: &str) -> String {
+    let trimmed = address.trim().trim_end_matches('/');
+    if trimmed.contains("://") {
+        trimmed.to_string()
+    } else {
+        format!("http://{trimmed}")
+    }
+}
+
+impl Client {
+    pub fn new(address: &str) -> Self {
+        Self { base: normalize_address(address), http: reqwest::Client::new() }
+    }
+
+    /// Lists the server's models and what each one is for.
+    pub async fn list_models(&self) -> Result<Vec<ModelInfo>, String> {
+        let names = self.model_names().await?;
+        let kinds = futures::future::join_all(names.iter().map(|name| self.capabilities(name))).await;
+        Ok(names
+            .into_iter()
+            .zip(kinds)
+            .map(|(name, caps)| {
+                let kind = ModelKind::detect(&name, caps.as_deref());
+                ModelInfo { name, kind }
+            })
+            .collect())
+    }
+
+    async fn capabilities(&self, name: &str) -> Option<Vec<String>> {
+        #[derive(Deserialize)]
+        struct Show {
+            #[serde(default)]
+            capabilities: Vec<String>,
+        }
+        let response = self
+            .http
+            .post(format!("{}/api/show", self.base))
+            .json(&serde_json::json!({ "model": name }))
+            .send()
+            .await
+            .ok()?;
+        response.json::<Show>().await.ok().map(|s| s.capabilities)
+    }
+
+    async fn model_names(&self) -> Result<Vec<String>, String> {
+        let response = self
+            .http
+            .get(format!("{}/api/tags", self.base))
+            .send()
+            .await
+            .map_err(|e| format!("Could not reach {}: {e}", self.base))?;
+        if !response.status().is_success() {
+            return Err(format!("Server returned {}", response.status()));
+        }
+        let tags: TagsResponse =
+            response.json().await.map_err(|e| format!("Unexpected reply from server: {e}"))?;
+        let mut names: Vec<String> = tags.models.into_iter().map(|m| m.name).collect();
+        names.sort();
+        Ok(names)
+    }
+
+    /// Streams a chat reply. The stream always ends with `Done` or `Error`.
+    /// With `tools`, the system prompt and tool definitions are sent too.
+    pub fn chat(
+        &self,
+        model: String,
+        mut messages: Vec<ChatMessage>,
+        tools: Option<(String, serde_json::Value)>,
+    ) -> impl Stream<Item = ChatEvent> + Send + 'static {
+        let mut wire_reminder = None;
+        let tool_definitions = tools.map(|(system, definitions)| {
+            messages.insert(0, ChatMessage::system(system));
+            // After a long chat, models (gemma4 especially) forget the tools
+            // described at the top and say they have none. Repeat their
+            // names at the end of the latest user message, on the wire only.
+            let index = messages.iter().rposition(|m| m.role == Role::User);
+            wire_reminder = index.map(|i| (i, tool_reminder(&definitions)));
+            definitions
+        });
+        let mut wire: Vec<WireMessage<'_>> = messages.iter().map(ChatMessage::to_wire).collect();
+        if let Some((index, reminder)) = wire_reminder {
+            wire[index].content.push_str(&reminder);
+        }
+        let request = self
+            .http
+            .post(format!("{}/api/chat", self.base))
+            .json(&ChatRequest {
+                model: &model,
+                messages: wire,
+                stream: true,
+                // Gemma, run without a tool template, writes made-up tool
+                // results after its calls; stop it there so the real ones run.
+                options: tool_definitions
+                    .as_ref()
+                    .map(|_| serde_json::json!({ "stop": ["<|tool_response>"] })),
+                tools: tool_definitions.as_ref(),
+            });
+        stream_events(request)
+    }
+
+    /// Generates an image with a model like flux2-klein or z-image-turbo,
+    /// reporting progress per step and ending with `Image` then `Done`.
+    pub fn generate_image(
+        &self,
+        model: String,
+        prompt: String,
+        options: ImageOptions,
+    ) -> impl Stream<Item = ChatEvent> + Send + 'static {
+        let mut body = serde_json::json!({ "model": model, "prompt": prompt, "stream": true });
+        for (key, value) in [("width", options.width), ("height", options.height), ("steps", options.steps)] {
+            if let Some(value) = value {
+                body[key] = value.into();
+            }
+        }
+        stream_events(self.http.post(format!("{}/api/generate", self.base)).json(&body))
+    }
+}
+
+/// Sends a request and turns its NDJSON reply into events. The stream always
+/// ends with `Done` or `Error`.
+fn stream_events(request: reqwest::RequestBuilder) -> impl Stream<Item = ChatEvent> + Send + 'static {
+        enum State {
+            Start(reqwest::RequestBuilder),
+            Reading {
+                body: futures::stream::BoxStream<'static, reqwest::Result<bytes::Bytes>>,
+                buffer: Vec<u8>,
+            },
+            Finished,
+        }
+
+        futures::stream::unfold(State::Start(request), |state| async move {
+            match state {
+                State::Finished => None,
+                State::Start(request) => match request.send().await {
+                    Err(e) => Some((vec![ChatEvent::Error(format!("Request failed: {e}"))], State::Finished)),
+                    Ok(response) if !response.status().is_success() => {
+                        let status = response.status();
+                        let body = response.text().await.unwrap_or_default();
+                        let detail = serde_json::from_str::<ChatChunk>(&body)
+                            .ok()
+                            .and_then(|c| c.error)
+                            .unwrap_or(body);
+                        Some((vec![ChatEvent::Error(format!("Server returned {status}: {detail}"))], State::Finished))
+                    }
+                    Ok(response) => Some((
+                        Vec::new(),
+                        State::Reading { body: response.bytes_stream().boxed(), buffer: Vec::new() },
+                    )),
+                },
+                State::Reading { mut body, mut buffer } => match body.next().await {
+                    Some(Ok(bytes)) => {
+                        buffer.extend_from_slice(&bytes);
+                        let mut events = Vec::new();
+                        while let Some(pos) = buffer.iter().position(|&b| b == b'\n') {
+                            let line: Vec<u8> = buffer.drain(..=pos).collect();
+                            for event in parse_line(&line) {
+                                let end = matches!(event, ChatEvent::Done | ChatEvent::Error(_));
+                                events.push(event);
+                                if end {
+                                    return Some((events, State::Finished));
+                                }
+                            }
+                        }
+                        Some((events, State::Reading { body, buffer }))
+                    }
+                    Some(Err(e)) => Some((vec![ChatEvent::Error(format!("Connection lost: {e}"))], State::Finished)),
+                    None => {
+                        // Body ended; handle a final line without a newline.
+                        let mut events = parse_line(&buffer);
+                        if !events.iter().any(|e| matches!(e, ChatEvent::Done | ChatEvent::Error(_))) {
+                            events.push(ChatEvent::Done);
+                        }
+                        Some((events, State::Finished))
+                    }
+                },
+            }
+        })
+        .flat_map(futures::stream::iter)
+}
+
+fn parse_line(line: &[u8]) -> Vec<ChatEvent> {
+    let Some(text) = std::str::from_utf8(line).ok().map(str::trim) else {
+        return vec![ChatEvent::Error("Server sent invalid UTF-8".into())];
+    };
+    if text.is_empty() {
+        return Vec::new();
+    }
+    match serde_json::from_str::<ChatChunk>(text) {
+        Err(e) => vec![ChatEvent::Error(format!("Bad chunk from server: {e}"))],
+        Ok(chunk) => {
+            if let Some(error) = chunk.error {
+                return vec![ChatEvent::Error(error)];
+            }
+            let mut events = Vec::new();
+            if let Some(message) = chunk.message {
+                if !message.content.is_empty() {
+                    events.push(ChatEvent::Delta(message.content));
+                }
+                if !message.tool_calls.is_empty() {
+                    events.push(ChatEvent::ToolCalls(message.tool_calls));
+                }
+            }
+            if let (Some(completed), Some(total)) = (chunk.completed, chunk.total) {
+                events.push(ChatEvent::ImageProgress { completed, total });
+            }
+            if let Some(image) = chunk.image.filter(|i| !i.is_empty()) {
+                events.push(ChatEvent::Image(image));
+            }
+            if chunk.done {
+                events.push(ChatEvent::Done);
+            }
+            events
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+
+    #[test]
+    fn reminds_the_model_of_its_tools() {
+        let all = crate::tools::Abilities { folders: false, web: true, search: true };
+        let note = tool_reminder(&crate::tools::definitions(all));
+        assert!(note.contains("web_search") && note.contains("read_search_result") && note.contains("fetch_url"), "{note}");
+        assert_eq!(tool_reminder(&serde_json::json!([])), "");
+    }
+
+    use super::*;
+
+    #[test]
+    fn detects_model_kinds() {
+        let caps = |c: &[&str]| c.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        assert_eq!(ModelKind::detect("x/z-image-turbo", Some(&caps(&["image"]))), ModelKind::Image);
+        assert_eq!(ModelKind::detect("gemma4", Some(&caps(&["completion"]))), ModelKind::Chat);
+        assert_eq!(ModelKind::detect("mxbai-embed-large", Some(&caps(&["embedding"]))), ModelKind::Embedding);
+        assert_eq!(ModelKind::detect("x/flux2-klein:4b", None), ModelKind::Image);
+        assert_eq!(ModelKind::detect("nomic-embed-text", None), ModelKind::Embedding);
+        assert_eq!(ModelKind::detect("qwen3", None), ModelKind::Chat);
+    }
+
+    #[test]
+    fn normalizes_addresses() {
+        assert_eq!(normalize_address("localhost:11434"), "http://localhost:11434");
+        assert_eq!(normalize_address(" https://box:1/ "), "https://box:1");
+    }
+
+    #[test]
+    fn attachments_go_on_the_wire() {
+        let message = ChatMessage::user(
+            "look",
+            vec![
+                Attachment::Image { name: "a.png".into(), data: "QUJD".into() },
+                Attachment::File { name: "notes.txt".into(), text: "hello".into() },
+            ],
+        );
+        let wire = serde_json::to_value(message.to_wire()).unwrap();
+        assert_eq!(wire["images"][0], "QUJD");
+        assert_eq!(wire["role"], "user");
+        let content = wire["content"].as_str().unwrap();
+        assert!(content.starts_with("look"));
+        assert!(content.contains("<file name=\"notes.txt\">\nhello\n</file>"));
+    }
+
+    #[test]
+    fn parses_chunks() {
+        assert!(matches!(
+            parse_line(br#"{"message":{"role":"assistant","content":"Hi"},"done":false}"#).as_slice(),
+            [ChatEvent::Delta(s)] if s == "Hi"
+        ));
+        assert!(matches!(parse_line(br#"{"done":true}"#).as_slice(), [ChatEvent::Done]));
+        assert!(matches!(
+            parse_line(br#"{"message":{"content":"!"},"done":true}"#).as_slice(),
+            [ChatEvent::Delta(_), ChatEvent::Done]
+        ));
+        assert!(matches!(parse_line(br#"{"error":"no model"}"#).as_slice(), [ChatEvent::Error(_)]));
+        assert!(matches!(
+            parse_line(br#"{"completed":2,"total":4,"done":false}"#).as_slice(),
+            [ChatEvent::ImageProgress { completed: 2, total: 4 }]
+        ));
+        assert!(matches!(
+            parse_line(br#"{"done":true,"image":"iVBOR","response":""}"#).as_slice(),
+            [ChatEvent::Image(i), ChatEvent::Done] if i == "iVBOR"
+        ));
+        let calls = parse_line(
+            br#"{"message":{"role":"assistant","content":"","tool_calls":[{"function":{"name":"run_command","arguments":{"program":"ls"}}}]},"done":false}"#,
+        );
+        assert!(matches!(calls.as_slice(), [ChatEvent::ToolCalls(c)] if c[0].function.name == "run_command"));
+        assert!(parse_line(b"  \n").is_empty());
+    }
+}

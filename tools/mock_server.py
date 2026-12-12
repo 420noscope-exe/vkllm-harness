@@ -1,0 +1,127 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: AGPL-3.0-or-later
+"""A tiny stand-in for a vkllm server, for trying the app without one.
+
+Serves /api/tags and a streamed /api/chat that replies with some markdown.
+Run: python3 tools/mock_server.py [port]   (default 11434)
+"""
+import base64
+import json
+import struct
+import zlib
+import sys
+import time
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+REPLY = """## Hello from the mock server
+
+You said: **{prompt}**
+
+Here is a list:
+
+- one
+- two with `inline code`
+
+```rust
+fn main() {{
+    println!("hi");
+}}
+```
+
+| Model | Kind |
+|-------|------|
+| flux2-klein | image |
+"""
+
+
+class Handler(BaseHTTPRequestHandler):
+    def do_GET(self):
+        if self.path == "/api/tags":
+            body = json.dumps({"models": [{"name": "llama3.2:3b"}, {"name": "qwen3:8b"}, {"name": "x/flux2-klein:4b"}, {"name": "mxbai-embed-large:latest"}]}).encode()
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+        else:
+            self.send_error(404)
+
+    def do_POST(self):
+        if self.path == "/api/show":
+            name = json.loads(self.rfile.read(int(self.headers["Content-Length"])))["model"]
+            caps = ["image"] if "flux" in name else ["embedding"] if "embed" in name else ["completion", "tools"]
+            body = json.dumps({"capabilities": caps}).encode()
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+            return
+        if self.path == "/api/generate":
+            self.generate()
+            return
+        if self.path != "/api/chat":
+            self.send_error(404)
+            return
+        request = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+        prompt = request["messages"][-1]["content"]
+        last = request["messages"][-1]
+        sys.stderr.write(
+            f"chat model={request['model']} messages={len(request['messages'])} tools={bool(request.get('tools'))} "
+            f"roles={[m['role'] for m in request['messages']]} "
+            f"images={len(last.get('images', []))} has_file={'<file name=' in prompt}\n"
+        )
+        self.send_response(200)
+        self.send_header("Content-Type", "application/x-ndjson")
+        self.end_headers()
+        if request.get("tools") and last["role"] == "user":
+            # Ask to use tools, the way a tool-capable model would.
+            calls = [
+                {"function": {"name": "list_directory", "arguments": {"path": "."}}},
+                {"function": {"name": "run_command", "arguments": {"program": "echo", "args": ["hello from", "a command"]}}},
+            ]
+            chunk = {"model": request["model"], "message": {"role": "assistant", "content": "Let me look.", "tool_calls": calls}, "done": False}
+            self.wfile.write((json.dumps(chunk) + "\n").encode())
+            self.wfile.write((json.dumps({"model": request["model"], "done": True}) + "\n").encode())
+            return
+        if last["role"] == "tool":
+            prompt = "tool results: " + " | ".join(m["content"].splitlines()[0] for m in request["messages"] if m["role"] == "tool")
+        text = REPLY.format(prompt=prompt)
+        for i in range(0, len(text), 6):
+            chunk = {"model": request["model"], "message": {"role": "assistant", "content": text[i:i + 6]}, "done": False}
+            self.wfile.write((json.dumps(chunk) + "\n").encode())
+            self.wfile.flush()
+            time.sleep(0.01)
+        self.wfile.write((json.dumps({"model": request["model"], "done": True}) + "\n").encode())
+
+
+    def generate(self):
+        request = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+        sys.stderr.write(f"generate model={request['model']} prompt={request['prompt']!r} "
+                         f"size={request.get('width')}x{request.get('height')} steps={request.get('steps')}\n")
+        self.send_response(200)
+        self.send_header("Content-Type", "application/x-ndjson")
+        self.end_headers()
+        total = request.get("steps") or 4
+        for i in range(1, total + 1):
+            self.wfile.write((json.dumps({"completed": i, "total": total, "done": False}) + "\n").encode())
+            self.wfile.flush()
+            time.sleep(0.3)
+        image = base64.b64encode(solid_png(request.get("width") or 256, request.get("height") or 256)).decode()
+        self.wfile.write((json.dumps({"done": True, "image": image, "response": ""}) + "\n").encode())
+
+
+def solid_png(width, height):
+    """A plain PNG with a gradient, so the app has something to show."""
+    rows = b"".join(
+        b"\x00" + b"".join(bytes((x * 255 // width, 80, y * 255 // height)) for x in range(width)) for y in range(height)
+    )
+    def chunk(kind, data):
+        return struct.pack(">I", len(data)) + kind + data + struct.pack(">I", zlib.crc32(kind + data) & 0xFFFFFFFF)
+    return (b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", struct.pack(">IIBBBBB", width, height, 8, 2, 0, 0, 0))
+            + chunk(b"IDAT", zlib.compress(rows)) + chunk(b"IEND", b""))
+
+
+if __name__ == "__main__":
+    port = int(sys.argv[1]) if len(sys.argv) > 1 else 11434
+    ThreadingHTTPServer(("127.0.0.1", port), Handler).serve_forever()

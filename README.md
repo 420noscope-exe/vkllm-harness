@@ -1,0 +1,144 @@
+# vkllm harness
+
+A desktop chat client for a vkllm server, built with Rust and Iced. vkllm
+speaks the Ollama HTTP API, so this also works against a plain Ollama server.
+Runs on Linux, macOS and Windows.
+
+## What works now
+
+- **Settings** (bottom left): set the server address, such as `127.0.0.1:11434`.
+  `http://` is added if you leave it out. Saving reconnects and reloads models.
+- **Left pane**: "New Session +" followed by every saved chat, newest first.
+- **New session view**: greeting, model dropdown (chat models from
+  `/api/tags`; image and embedding models are left out), prompt
+  box and Send button. Sending starts a chat.
+- **Chat view**: replies stream in from `/api/chat` and render as markdown
+  (headings, lists, code blocks, tables, links). Stop ends a reply early.
+- **Attachments**: "+ > Attach files…", dragging files onto the window, or
+  passing file paths on the command line. Images (png, jpg, webp, gif, bmp,
+  up to 20 MB) go to vision models; text files (up to 1 MB) are sent inline.
+  Other binary files are refused with a message.
+- **Image generation**: image models (flux2-klein, z-image-turbo, or any
+  model whose `/api/show` capabilities include `image`) appear in the model
+  dropdown marked "(image)". Chats with them send your prompt to
+  `/api/generate`, show step progress, and display the PNG with a
+  "Save image…" button. Image size and step count are set per chat in the
+  chat settings pane.
+- **Chat settings pane** (right, toggled from the chat header): change the
+  chat's model, grant or remove folders, choose whether to ask before
+  commands run, delete the chat. Granted folders stay until removed.
+- **Folder access and commands**: once a chat has a granted folder, the model
+  gets four tools: `list_directory`, `read_file`, `write_file` and
+  `run_command`. Commands start through `std::process::Command` with no
+  shell unless the model runs one explicitly. By default you approve each
+  command or file write (Allow, Always allow in this chat, or Deny). The model
+  needs tool support (for example qwen3, gpt-oss, llama3.2).
+
+- **Web pages**: "+ > Add web page…" fetches a page you type or paste and
+  attaches it as Markdown (scripts, styles, navigation and footers are left
+  out; up to 100,000 characters). Addresses without `http://` or `https://`
+  get https, except IP addresses, `localhost` and `.local`/`.lan` names,
+  which get http. Pages you add are fetched whatever the chat's web setting.
+- **Web access for the model**: off for every new chat. Turn it on with
+  "+ > Let the model use the web" or in the chat settings pane, and the model
+  gets a `fetch_url` tool (pages come back as Markdown, cut to 40,000
+  characters). It asks first like commands do, unless you turned that off.
+  The model may only fetch public internet addresses: localhost, private
+  and link-local ranges (like 192.168.x.x) are refused, every redirect is
+  checked again, and the connection goes to the address that was checked.
+- **Local search**: the model gets `web_search` and `read_search_result`,
+  backed by your local-search (`lsearch`) server (`/api/v1/search` and
+  `/api/v1/page`). Set its address in Settings (default `127.0.0.1:8080`);
+  Settings shows whether it answers. Settings also picks how the model reads a result: the copy
+  lsearch stored (default, offline) or the live page as Markdown (falls back
+  to the stored copy; only URLs in the index). Live reads follow the model's
+  public-only rules, except that a page indexed at a private IP or under one
+  of "Your network's domains" in Settings (default `localhost, local, lan`)
+  may be read from that same host and port; redirects never go to any other
+  local address. Searches that find nothing are retried
+  with simpler queries (no filler words or version numbers, then fewer words). On for new chats; switch it
+  off per chat from "+" or the chat settings pane. Searches never leave the
+  search server you set, and need no approval.
+
+### Safety rules for tools
+
+- Every path is resolved (following symlinks) and must be inside a granted
+  folder. Commands run in a granted folder, and absolute paths in their
+  arguments must also be inside one.
+- Elevation is never allowed: sudo, su, doas, pkexec, runas, gsudo and
+  similar are refused, as the program or inside its arguments (for example
+  `sh -c "sudo ..."` or PowerShell `-Verb RunAs`). If the harness itself runs
+  as root or administrator, it refuses to run any command.
+- On Linux, commands start with `no_new_privs`, so setuid programs can't gain
+  privileges. On Windows, programs that need elevation fail instead of
+  showing a UAC prompt.
+- Commands get no stdin, stop after 120 seconds, and output is capped at 32 KB.
+- This is a guard against mistakes, not a full sandbox: a program you allow
+  can still read files outside the folder by itself. Keep "Ask before
+  running" on for models you don't trust.
+- Chats and settings are saved as JSON:
+  - Linux: `~/.config/vkllm-harness/settings.json`, `~/.local/share/vkllm-harness/sessions/`
+  - macOS: `~/Library/Application Support/vkllm-harness/`
+  - Windows: `%APPDATA%\vkllm-harness\`
+  - Set `VKLLM_HARNESS_HOME` to keep everything in one folder instead.
+
+## Build and run
+
+Needs Rust 1.88 or newer (`rustup update`).
+
+```sh
+cargo run --release
+```
+
+On Linux you may need the usual windowing libraries, for example on
+Debian/Ubuntu: `sudo apt install libxkbcommon-x11-0 libwayland-client0 libvulkan1`.
+
+## Trying it without a server
+
+`tools/mock_server.py` is a tiny fake server that lists two models and streams
+back a markdown reply:
+
+```sh
+python3 tools/mock_server.py 18434
+# then set the address to 127.0.0.1:18434 in Settings
+```
+
+## Checking against a real server
+
+`examples/live_check.rs` runs the model list, a streamed chat, the tool loop
+in a temporary folder (tools are approved automatically), a `fetch_url`
+round, the private-address refusals, the elevation guards and an image
+generation, without the UI:
+
+```sh
+cargo run --example live_check -- localhost:11434 qwen3-coder:30b x/z-image-turbo:latest
+```
+
+## Layout
+
+- `src/api.rs`: Ollama-compatible client (model list, streamed chat).
+- `src/store.rs`: settings and chat persistence.
+- `src/attach.rs`: loading attachments.
+- `src/tools.rs`: the model's tools and the folder and elevation checks.
+- `src/search.rs`: the local-search client.
+- `src/web.rs`: fetching pages, HTML to Markdown, the public-address check.
+- `src/app.rs`: Iced state, update logic and views (the binary).
+- `src/lib.rs`: everything else, also used by `examples/live_check.rs`.
+
+## License
+
+Copyright (C) 2026 Pasquale Nicola Popolizio.
+
+vkllm harness is free software: you can redistribute it and/or modify it
+under the terms of the GNU Affero General Public License as published by the
+Free Software Foundation, either version 3 of the License, or (at your option)
+any later version. See [LICENSE](LICENSE). Settings > About shows the notice
+and the full license text in the app.
+
+The crates it is built from are under permissive licenses (MIT, Apache-2.0,
+BSD and similar) or MPL-2.0, all compatible with the AGPL; their licenses and
+notices are collected in [THIRD-PARTY-LICENSES.md](THIRD-PARTY-LICENSES.md).
+After changing dependencies, run `python3 tools/third_party_licenses.py` to
+refresh that file and `cargo deny check licenses` (see `deny.toml`) to check
+nothing incompatible came in. If you give the program to someone else, give
+them its source code too (or a written offer of it), as the license requires.
