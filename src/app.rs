@@ -115,8 +115,9 @@ enum Phase {
     Streaming(task::Handle),
     /// Waiting for the user to allow or deny tool call `n`.
     Approval(usize),
-    /// Running tool call `n`.
-    Running(usize, task::Handle),
+    /// Running tool call `n`; the handle stops waiting for it and the
+    /// cancel flag stops a command it started.
+    Running(usize, task::Handle, tools::Cancel),
 }
 
 pub struct App {
@@ -201,6 +202,8 @@ pub enum Message {
     ToggleChatSettings,
     ChatModelSelected(Uuid, String),
     DeleteSession(Uuid),
+    /// The window's close button: stop running commands, then quit.
+    CloseRequested,
     DismissError,
     AttachClicked,
     PlusClicked,
@@ -448,7 +451,7 @@ impl App {
             )
             .abortable();
             if let Some(turn) = self.turn.as_mut() {
-                turn.phase = Phase::Running(index, handle);
+                turn.phase = Phase::Running(index, handle, tools::Cancel::new());
             }
             return task;
         }
@@ -466,16 +469,18 @@ impl App {
             )
             .abortable();
             if let Some(turn) = self.turn.as_mut() {
-                turn.phase = Phase::Running(index, handle);
+                turn.phase = Phase::Running(index, handle, tools::Cancel::new());
             }
             return task;
         }
         let sandbox = Sandbox::new(self.session(id).map(|s| s.allowed_folders.as_slice()).unwrap_or_default());
+        let cancel = tools::Cancel::new();
+        let thread_cancel = cancel.clone();
         let (task, handle) = Task::perform(
             async move {
                 let (sender, receiver) = futures::channel::oneshot::channel();
                 std::thread::spawn(move || {
-                    let _ = sender.send(tools::execute(&call, &sandbox));
+                    let _ = sender.send(tools::execute_with(&call, &sandbox, &thread_cancel));
                 });
                 receiver.await.unwrap_or_else(|_| "Error: the tool stopped unexpectedly.".to_string())
             },
@@ -483,7 +488,7 @@ impl App {
         )
         .abortable();
         if let Some(turn) = self.turn.as_mut() {
-            turn.phase = Phase::Running(index, handle);
+            turn.phase = Phase::Running(index, handle, cancel);
         }
         task
     }
@@ -566,7 +571,12 @@ impl App {
             return;
         };
         match &turn.phase {
-            Phase::Streaming(handle) | Phase::Running(_, handle) => handle.abort(),
+            Phase::Streaming(handle) => handle.abort(),
+            Phase::Running(_, handle, cancel) => {
+                handle.abort();
+                // Stops the command and everything it started.
+                cancel.cancel();
+            }
             Phase::Approval(_) => {}
         }
         let id = turn.session;
@@ -845,7 +855,7 @@ impl App {
                 Task::none()
             }
             Message::ToolFinished(id, output) => match self.turn.as_ref().map(|t| (t.session, &t.phase)) {
-                Some((session, Phase::Running(index, _))) if session == id => {
+                Some((session, Phase::Running(index, _, _))) if session == id => {
                     let index = *index;
                     self.tool_done(index, output)
                 }
@@ -971,6 +981,11 @@ impl App {
                 self.rendered.remove(&id);
                 self.screen = Screen::NewSession;
                 Task::none()
+            }
+            Message::CloseRequested => {
+                self.finish_turn();
+                tools::stop_all_commands(std::time::Duration::from_secs(5));
+                iced::exit()
             }
             Message::DismissError => {
                 self.error = None;
@@ -1120,13 +1135,17 @@ impl App {
     /// Files dropped on the window become attachments, unless the settings
     /// screen is open.
     pub fn subscription(&self) -> Subscription<Message> {
+        // Closing the window first stops any running command (see
+        // `exit_on_close_request(false)` in main.rs).
+        let close = window::close_requests().map(|_| Message::CloseRequested);
         if self.screen == Screen::Settings {
-            return Subscription::none();
+            return close;
         }
-        event::listen_with(|event, _status, _window| match event {
+        let drops = event::listen_with(|event, _status, _window| match event {
             Event::Window(window::Event::FileDropped(path)) => Some(Message::FilesChosen(vec![path])),
             _ => None,
-        })
+        });
+        Subscription::batch([close, drops])
     }
 
     pub fn view(&self) -> Element<'_, Message> {
@@ -1439,7 +1458,7 @@ impl App {
         let theme = self.theme();
         let approval = self.awaiting_approval().filter(|(s, _, _)| *s == id);
         let running = self.turn.as_ref().and_then(|t| match t.phase {
-            Phase::Running(index, _) if t.session == id => Some((t.assistant, index)),
+            Phase::Running(index, _, _) if t.session == id => Some((t.assistant, index)),
             _ => None,
         });
 

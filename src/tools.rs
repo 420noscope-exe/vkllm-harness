@@ -5,7 +5,10 @@
 //! Every path is resolved and checked against the chat's granted folders
 //! before anything is read, written or run. Commands are started directly
 //! with `std::process::Command` (no shell unless the model asks for one),
-//! with stdin closed, a time limit, and the following guards against
+//! with stdin closed and a time limit. Each command runs in its own process
+//! group (a job object on Windows), and when it ends, times out or is
+//! stopped, everything it started is stopped too, so a window or server it
+//! left running can't keep the tool call waiting. The following guards stop
 //! elevation:
 //!
 //! - Known elevation tools (sudo, su, doas, pkexec, runas, gsudo, ...) are
@@ -65,6 +68,9 @@ impl ToolCall {
                         line.push(' ');
                         line.push_str(&shell_quote(arg.as_str().unwrap_or("")));
                     }
+                }
+                if let Some(after) = stop_after_arg(args) {
+                    line.push_str(&format!("  (stop after {} s)", after.as_secs()));
                 }
                 let dir = s("working_dir");
                 if dir.is_empty() { format!("Run: {line}") } else { format!("Run: {line}  (in {dir})") }
@@ -415,13 +421,14 @@ fn folder_definitions() -> Value {
             "type": "function",
             "function": {
                 "name": "run_command",
-                "description": "Run a program inside a granted folder and return its exit code and output. Put the program itself in program and its arguments in args, e.g. program \"cargo\" with args [\"new\", \"demo\"], or program \"ls\" with args [\"-F\"]. It runs directly, not through a shell, so pipes, redirection and && don't work; only for those, use program \"sh\" with args [\"-c\", \"the whole command line\"] (or \"powershell\" with [\"-Command\", \"...\"] on Windows). Administrator or root privileges are never available.",
+                "description": "Run a program inside a granted folder and return its exit code and output. Put the program itself in program and its arguments in args, e.g. program \"cargo\" with args [\"new\", \"demo\"], or program \"ls\" with args [\"-F\"]. It runs directly, not through a shell, so pipes, redirection and && don't work; only for those, use program \"sh\" with args [\"-c\", \"the whole command line\"] (or \"powershell\" with [\"-Command\", \"...\"] on Windows). Administrator or root privileges are never available. Programs that keep running (GUI apps, servers) never exit on their own; use stop_after_seconds for them.",
                 "parameters": {
                     "type": "object",
                     "properties": {
                         "program": { "type": "string", "description": "The executable to run, like cargo, git or ls. Not a shell unless you need shell features." },
                         "args": { "type": "array", "items": { "type": "string" }, "description": "Arguments for that program, one per item." },
-                        "working_dir": { "type": "string", "description": "Folder to run in; defaults to the first granted folder." }
+                        "working_dir": { "type": "string", "description": "Folder to run in; defaults to the first granted folder." },
+                        "stop_after_seconds": { "type": "integer", "minimum": 1, "maximum": 120, "description": "For programs that keep running until closed, like GUI apps and servers (e.g. cargo run on a GUI app): stop the program after this many seconds and return its output so far. If it exits or crashes before then, you get its exit code as usual. 15 is a good value for checking that an app starts." }
                     },
                     "required": ["program"]
                 }
@@ -439,7 +446,11 @@ pub fn system_prompt(folders: &[PathBuf], web: bool, search: bool) -> String {
             "You can work with files and run programs on the user's {os} computer using the provided tools. \
              You may only access these folders and their contents:\n{}\n\
              Relative paths are resolved against the first folder. Commands run without administrator or root \
-             privileges and time out after {} seconds. ",
+             privileges and time out after {} seconds. GUI apps and servers never exit on their own: to check that \
+             one starts, run it with run_command's stop_after_seconds (for example 15); if it is still running \
+             then, it started without crashing. You cannot see or click its window, so check behaviour with \
+             cargo build, cargo check and tests (cargo test) instead. Report results only as the tool output shows \
+             them; never claim something worked beyond what the output shows. ",
             list.join("\n"),
             COMMAND_TIMEOUT.as_secs(),
             os = std::env::consts::OS,
@@ -584,6 +595,17 @@ fn dunce_canonicalize(path: &Path) -> std::io::Result<PathBuf> {
 /// Runs one tool call and returns the text to send back to the model.
 /// Blocking; call it off the UI thread.
 pub fn execute(call: &ToolCall, sandbox: &Sandbox) -> String {
+    execute_with(call, sandbox, &Cancel::new())
+}
+
+/// Like [`execute`], but a running command stops (with everything it
+/// started) as soon as `cancel` is set.
+pub fn execute_with(call: &ToolCall, sandbox: &Sandbox, cancel: &Cancel) -> String {
+    let limits = Limits { timeout: COMMAND_TIMEOUT, stop_after: stop_after_arg(&call.function.arguments), cancel: cancel.clone() };
+    execute_limited(call, sandbox, &limits)
+}
+
+fn execute_limited(call: &ToolCall, sandbox: &Sandbox, limits: &Limits) -> String {
     let args = &call.function.arguments;
     let get = |k: &str| args.get(k).and_then(Value::as_str);
     let result = match call.function.name.as_str() {
@@ -603,7 +625,7 @@ pub fn execute(call: &ToolCall, sandbox: &Sandbox) -> String {
                 .and_then(Value::as_array)
                 .map(|a| a.iter().map(|v| v.as_str().map(str::to_string).unwrap_or_else(|| v.to_string())).collect())
                 .unwrap_or_default();
-            run_command(sandbox, program, &list, get("working_dir"))
+            run_command(sandbox, program, &list, get("working_dir"), limits)
         }
         "fetch_url" => Err("fetch_url runs through tools::fetch_url.".into()),
         other => Err(format!("Unknown tool \"{other}\".")),
@@ -738,7 +760,28 @@ fn posix_quote(arg: &str) -> String {
     if plain { arg.to_string() } else { format!("'{}'", arg.replace('\'', "'\\''")) }
 }
 
-fn run_command(sandbox: &Sandbox, program: &str, args: &[String], working_dir: Option<&str>) -> Result<String, String> {
+/// How long a command may run and how it can be stopped early.
+struct Limits {
+    /// The hard limit; the command is stopped after this.
+    timeout: Duration,
+    /// The model's `stop_after_seconds`: stop it after this, and report
+    /// that it was still running rather than a time-out.
+    stop_after: Option<Duration>,
+    cancel: Cancel,
+}
+
+/// Reads `stop_after_seconds` from the model's arguments: a whole number of
+/// seconds, kept between 1 and the command time limit.
+fn stop_after_arg(args: &Value) -> Option<Duration> {
+    let value = args.get("stop_after_seconds")?;
+    let secs = value.as_f64().or_else(|| value.as_str().and_then(|s| s.trim().parse().ok()))?;
+    if !secs.is_finite() {
+        return None;
+    }
+    Some(Duration::from_secs((secs.round() as u64).clamp(1, COMMAND_TIMEOUT.as_secs())))
+}
+
+fn run_command(sandbox: &Sandbox, program: &str, args: &[String], working_dir: Option<&str>, limits: &Limits) -> Result<String, String> {
     if program.trim().is_empty() {
         return Err("Missing \"program\".".into());
     }
@@ -749,12 +792,20 @@ fn run_command(sandbox: &Sandbox, program: &str, args: &[String], working_dir: O
             fixed.iter().map(|a| posix_quote(a)).collect::<Vec<_>>().join(" "),
             args[0],
         );
-        return run_command_checked(sandbox, program, &fixed, &dir).map(|out| note + &out);
+        return run_command_checked(sandbox, program, &fixed, &dir, limits).map(|out| note + &out);
     }
-    run_command_checked(sandbox, program, args, &dir)
+    run_command_checked(sandbox, program, args, &dir, limits)
 }
 
-fn run_command_checked(sandbox: &Sandbox, program: &str, args: &[String], dir: &Path) -> Result<String, String> {
+/// How a command's run ended.
+enum Ending {
+    Exited(std::process::ExitStatus),
+    TimedOut,
+    StillRunning(Duration),
+    Cancelled,
+}
+
+fn run_command_checked(sandbox: &Sandbox, program: &str, args: &[String], dir: &Path, limits: &Limits) -> Result<String, String> {
     if running_elevated() {
         return Err("Refused: the harness is running as root or administrator, so it won't run commands. Restart it as a normal user.".into());
     }
@@ -785,19 +836,45 @@ fn run_command_checked(sandbox: &Sandbox, program: &str, args: &[String], dir: &
     command.args(args).current_dir(dir).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
     // Nothing should be able to prompt for a password.
     command.env_remove("SUDO_ASKPASS").env_remove("SSH_ASKPASS");
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        // Its own process group, so everything it starts (a shell's
+        // children, a window `cargo run` opened, `&` jobs) can be stopped
+        // together.
+        command.process_group(0);
+    }
     #[cfg(target_os = "linux")]
     {
         use std::os::unix::process::CommandExt;
         unsafe extern "C" {
             fn prctl(option: i32, arg2: u64, arg3: u64, arg4: u64, arg5: u64) -> i32;
         }
+        unsafe extern "C" {
+            fn getppid() -> i32;
+        }
+        const PR_SET_PDEATHSIG: i32 = 1;
         const PR_SET_NO_NEW_PRIVS: i32 = 38;
-        // SAFETY: prctl(PR_SET_NO_NEW_PRIVS) is async-signal-safe and only
-        // affects the child about to exec.
+        const SIGKILL: u64 = 9;
+        let harness = std::process::id() as i32;
+        // SAFETY: prctl and getppid are async-signal-safe and only affect
+        // the child about to exec.
         unsafe {
-            command.pre_exec(|| {
+            command.pre_exec(move || {
                 if prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) != 0 {
                     return Err(std::io::Error::last_os_error());
+                }
+                // If the harness is killed, the program dies with it. The
+                // signal fires when the spawning *thread* ends; that thread
+                // waits in run_command_checked until the command is over.
+                // It reaches only this child; the reaper (see
+                // ProcessGroup::new) covers what it starts.
+                if prctl(PR_SET_PDEATHSIG, SIGKILL, 0, 0, 0) != 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                // The harness died before the line above took effect.
+                if getppid() != harness {
+                    return Err(std::io::Error::other("the harness exited"));
                 }
                 Ok(())
             });
@@ -815,58 +892,612 @@ fn run_command_checked(sandbox: &Sandbox, program: &str, args: &[String], dir: &
         Some(740) => format!("Refused by Windows: {program} requires administrator rights."),
         _ => format!("Could not start {program}: {e}"),
     })?;
+    let mut group = ProcessGroup::new(&child);
+    let _registered = Registration::new(&limits.cancel);
 
-    let mut stdout = child.stdout.take().expect("piped");
-    let mut stderr = child.stderr.take().expect("piped");
-    let out_thread = std::thread::spawn(move || read_capped(&mut stdout));
-    let err_thread = std::thread::spawn(move || read_capped(&mut stderr));
+    let out = Capture::start(child.stdout.take().expect("piped"));
+    let err = Capture::start(child.stderr.take().expect("piped"));
 
     let start = Instant::now();
-    let status = loop {
-        match child.try_wait().map_err(|e| e.to_string())? {
-            Some(status) => break Some(status),
-            None if start.elapsed() > COMMAND_TIMEOUT => {
-                let _ = child.kill();
-                let _ = child.wait();
-                break None;
-            }
-            None => std::thread::sleep(Duration::from_millis(50)),
+    let ending = loop {
+        if let Some(status) = child.try_wait().map_err(|e| e.to_string())? {
+            break Ending::Exited(status);
         }
+        if limits.cancel.is_cancelled() {
+            break Ending::Cancelled;
+        }
+        if let Some(after) = limits.stop_after
+            && start.elapsed() >= after
+        {
+            break Ending::StillRunning(after);
+        }
+        if start.elapsed() >= limits.timeout {
+            break Ending::TimedOut;
+        }
+        std::thread::sleep(Duration::from_millis(50));
     };
-    let out = out_thread.join().unwrap_or_default();
-    let err = err_thread.join().unwrap_or_default();
+    // Stop whatever is left: the program itself, or anything it left
+    // running in the background after it exited.
+    let leftovers = group.stop(&mut child);
 
-    let mut report = match status {
-        Some(s) => match s.code() {
+    // Whatever still holds the pipes is outside our reach now; don't wait on
+    // it for long.
+    let deadline = Instant::now() + PIPE_GRACE;
+    let (out, out_open) = out.finish(deadline);
+    let (err, err_open) = err.finish(deadline);
+
+    let mut report = match ending {
+        Ending::Exited(s) => match s.code() {
             Some(code) => format!("Exit code: {code}\n"),
             None => "Exited by signal\n".to_string(),
         },
-        None => format!("Timed out after {} seconds and was stopped.\n", COMMAND_TIMEOUT.as_secs()),
+        Ending::TimedOut => format!("Timed out after {} seconds and was stopped.\n", limits.timeout.as_secs()),
+        Ending::StillRunning(after) => format!(
+            "Still running after {} s, which is normal for GUI apps and servers; it was stopped. Output so far:\n",
+            after.as_secs()
+        ),
+        Ending::Cancelled => "Stopped by the user while it was running.\n".to_string(),
     };
+    if leftovers && matches!(ending, Ending::Exited(_)) {
+        report.push_str("(Programs it left running in the background were stopped.)\n");
+    }
     if !out.is_empty() {
         report.push_str(&format!("stdout:\n{out}\n"));
     }
     if !err.is_empty() {
         report.push_str(&format!("stderr:\n{err}\n"));
     }
+    if out_open || err_open {
+        report.push_str("[output still open, stopped waiting]\n");
+    }
     Ok(report)
 }
 
-fn read_capped(reader: &mut impl Read) -> String {
-    let mut buffer = Vec::new();
-    let _ = reader.read_to_end(&mut buffer);
-    let truncated = buffer.len() > MAX_OUTPUT_BYTES;
-    buffer.truncate(MAX_OUTPUT_BYTES);
-    let mut text = String::from_utf8_lossy(&buffer).into_owned();
-    if truncated {
-        text.push_str("\n[output truncated]");
+/// How long to wait for output after the command has been stopped.
+const PIPE_GRACE: Duration = Duration::from_secs(2);
+/// How long stopped programs get to exit before they are killed.
+#[cfg(unix)]
+const TERM_GRACE: Duration = Duration::from_secs(2);
+/// Output kept from the start and from the end; errors tend to come last.
+const HEAD_BYTES: usize = 4 * 1024;
+const TAIL_BYTES: usize = MAX_OUTPUT_BYTES - HEAD_BYTES;
+
+/// The start and end of a stream, filled by a reader thread.
+#[derive(Default)]
+struct Captured {
+    head: Vec<u8>,
+    tail: std::collections::VecDeque<u8>,
+    total: usize,
+}
+
+impl Captured {
+    fn push(&mut self, mut data: &[u8]) {
+        self.total += data.len();
+        let room = HEAD_BYTES - self.head.len();
+        let n = room.min(data.len());
+        self.head.extend_from_slice(&data[..n]);
+        data = &data[n..];
+        self.tail.extend(data);
+        if self.tail.len() > TAIL_BYTES {
+            let excess = self.tail.len() - TAIL_BYTES;
+            self.tail.drain(..excess);
+        }
     }
-    text
+
+    fn text(&self) -> String {
+        let tail: Vec<u8> = self.tail.iter().copied().collect();
+        let cut = self.total - self.head.len() - tail.len();
+        if cut == 0 {
+            let mut all = self.head.clone();
+            all.extend_from_slice(&tail);
+            return String::from_utf8_lossy(&all).into_owned();
+        }
+        format!(
+            "{}\n[... {cut} bytes of output cut ...]\n{}",
+            String::from_utf8_lossy(&self.head),
+            String::from_utf8_lossy(&tail)
+        )
+    }
+}
+
+/// A stream being read on its own thread.
+struct Capture {
+    data: std::sync::Arc<std::sync::Mutex<Captured>>,
+    done: std::sync::mpsc::Receiver<()>,
+}
+
+impl Capture {
+    fn start(mut reader: impl Read + Send + 'static) -> Self {
+        let data = std::sync::Arc::new(std::sync::Mutex::new(Captured::default()));
+        let (sender, done) = std::sync::mpsc::channel();
+        let shared = data.clone();
+        std::thread::spawn(move || {
+            let mut buffer = [0u8; 8192];
+            loop {
+                match reader.read(&mut buffer) {
+                    Ok(0) => break,
+                    Ok(n) => shared.lock().unwrap_or_else(|e| e.into_inner()).push(&buffer[..n]),
+                    Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                    Err(_) => break,
+                }
+            }
+            let _ = sender.send(());
+        });
+        Self { data, done }
+    }
+
+    /// The output so far, waiting until `deadline` for the stream to end.
+    /// The flag is true when it was still open.
+    fn finish(self, deadline: Instant) -> (String, bool) {
+        let open = self.done.recv_timeout(deadline.saturating_duration_since(Instant::now())).is_err_and(|e| e == std::sync::mpsc::RecvTimeoutError::Timeout);
+        let text = self.data.lock().unwrap_or_else(|e| e.into_inner()).text();
+        (text, open)
+    }
+}
+
+/// Lets the app stop a running command (Stop, a deleted chat, closing the
+/// window). Cloning shares the flag.
+#[derive(Debug, Clone, Default)]
+pub struct Cancel(std::sync::Arc<std::sync::atomic::AtomicBool>);
+
+impl Cancel {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn cancel(&self) {
+        self.0.store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    pub fn is_cancelled(&self) -> bool {
+        self.0.load(std::sync::atomic::Ordering::SeqCst)
+    }
+}
+
+/// The commands running now, so they can all be stopped when the app quits.
+static RUNNING: std::sync::Mutex<Vec<(u64, Cancel)>> = std::sync::Mutex::new(Vec::new());
+static NEXT_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+struct Registration(u64);
+
+impl Registration {
+    fn new(cancel: &Cancel) -> Self {
+        let id = NEXT_ID.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        RUNNING.lock().unwrap_or_else(|e| e.into_inner()).push((id, cancel.clone()));
+        Self(id)
+    }
+}
+
+impl Drop for Registration {
+    fn drop(&mut self) {
+        RUNNING.lock().unwrap_or_else(|e| e.into_inner()).retain(|(id, _)| *id != self.0);
+    }
+}
+
+/// Stops every running command and waits up to `wait` for them to be gone.
+/// Call it before the app exits.
+pub fn stop_all_commands(wait: Duration) {
+    for (_, cancel) in RUNNING.lock().unwrap_or_else(|e| e.into_inner()).iter() {
+        cancel.cancel();
+    }
+    let deadline = Instant::now() + wait;
+    while Instant::now() < deadline && !RUNNING.lock().unwrap_or_else(|e| e.into_inner()).is_empty() {
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+/// Everything a command started: a process group on Unix, a job object on
+/// Windows.
+struct ProcessGroup {
+    #[cfg(unix)]
+    pgid: i32,
+    /// Kills the group if the harness dies without stopping it.
+    #[cfg(unix)]
+    reaper: Option<Reaper>,
+    #[cfg(windows)]
+    job: Option<windows_job::Job>,
+}
+
+#[cfg(unix)]
+mod signals {
+    unsafe extern "C" {
+        fn kill(pid: i32, sig: i32) -> i32;
+    }
+    pub const SIGKILL: i32 = 9;
+    pub const SIGTERM: i32 = 15;
+
+    /// Sends `sig` to process group `pgid`; true if any process got it.
+    pub fn to_group(pgid: i32, sig: i32) -> bool {
+        // SAFETY: kill has no memory-safety preconditions; a negative pid
+        // addresses only the group the harness created for this command.
+        pgid > 1 && unsafe { kill(-pgid, sig) } == 0
+    }
+}
+
+impl ProcessGroup {
+    #[cfg(unix)]
+    fn new(child: &std::process::Child) -> Self {
+        let pgid = child.id() as i32;
+        Self { pgid, reaper: Reaper::start(pgid) }
+    }
+
+    #[cfg(windows)]
+    fn new(child: &std::process::Child) -> Self {
+        Self { job: windows_job::Job::for_child(child) }
+    }
+
+    #[cfg(not(any(unix, windows)))]
+    fn new(_child: &std::process::Child) -> Self {
+        Self {}
+    }
+
+    /// Stops the command and everything it started, then reaps it. Returns
+    /// true if anything was still running.
+    #[cfg(unix)]
+    fn stop(&mut self, child: &mut std::process::Child) -> bool {
+        let leftovers = self.stop_group(child);
+        if let Some(reaper) = self.reaper.take() {
+            reaper.dismiss();
+        }
+        leftovers
+    }
+
+    #[cfg(unix)]
+    fn stop_group(&self, child: &mut std::process::Child) -> bool {
+        use signals::*;
+        let _ = child.try_wait();
+        if !to_group(self.pgid, SIGTERM) {
+            let _ = child.wait();
+            return false;
+        }
+        let start = Instant::now();
+        loop {
+            // Reap our child so it doesn't count as alive.
+            let _ = child.try_wait();
+            if !to_group(self.pgid, 0) {
+                break;
+            }
+            if start.elapsed() >= TERM_GRACE {
+                to_group(self.pgid, SIGKILL);
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let _ = child.wait();
+        true
+    }
+
+    #[cfg(windows)]
+    fn stop(&mut self, child: &mut std::process::Child) -> bool {
+        let running = child.try_wait().ok().flatten().is_none();
+        let leftovers = match &self.job {
+            Some(job) => {
+                let active = job.active_processes() > 0;
+                job.terminate();
+                active
+            }
+            None => {
+                let _ = child.kill();
+                running
+            }
+        };
+        let _ = child.wait();
+        leftovers
+    }
+
+    #[cfg(not(any(unix, windows)))]
+    fn stop(&mut self, child: &mut std::process::Child) -> bool {
+        let running = child.try_wait().ok().flatten().is_none();
+        let _ = child.kill();
+        let _ = child.wait();
+        running
+    }
+}
+
+/// A small `sh` process, in a process group of its own, that waits on a
+/// pipe only the harness holds open. When the command ends normally the
+/// harness writes a line and it exits. If the harness dies instead (even by
+/// SIGKILL), the pipe closes and it stops the command's whole group: TERM,
+/// then KILL after 2 s. The parent-death signal only reaches the direct
+/// child, so this is what covers shells' children and windows they opened.
+#[cfg(unix)]
+struct Reaper {
+    process: std::process::Child,
+    pipe: std::io::PipeWriter,
+}
+
+#[cfg(unix)]
+impl Reaper {
+    const SCRIPT: &str = "if read -r _; then exit 0; fi; kill -TERM -$1 2>/dev/null; sleep 2; kill -KILL -$1 2>/dev/null; exit 0";
+
+    fn start(pgid: i32) -> Option<Self> {
+        use std::os::unix::process::CommandExt;
+        // std creates both ends close-on-exec, so commands never inherit
+        // the write end.
+        let (reader, pipe) = std::io::pipe().ok()?;
+        let process = Command::new("sh")
+            .args(["-c", Self::SCRIPT, "vkllm-reaper", &pgid.to_string()])
+            .stdin(reader)
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .process_group(0)
+            .spawn()
+            .ok()?;
+        Some(Self { process, pipe })
+    }
+
+    /// The command is over: let the reaper exit without killing anything.
+    fn dismiss(mut self) {
+        use std::io::Write;
+        let _ = self.pipe.write_all(b"done\n");
+        drop(self.pipe);
+        let start = Instant::now();
+        while self.process.try_wait().ok().flatten().is_none() {
+            if start.elapsed() > Duration::from_secs(1) {
+                let _ = self.process.kill();
+                let _ = self.process.wait();
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+}
+
+/// A Windows job object that kills its processes when terminated or when
+/// the harness exits (the last handle closes).
+#[cfg(windows)]
+mod windows_job {
+    use std::ffi::c_void;
+    use std::os::windows::io::AsRawHandle;
+
+    type Handle = *mut c_void;
+
+    #[repr(C)]
+    #[derive(Default)]
+    struct BasicLimits {
+        per_process_user_time_limit: i64,
+        per_job_user_time_limit: i64,
+        limit_flags: u32,
+        minimum_working_set_size: usize,
+        maximum_working_set_size: usize,
+        active_process_limit: u32,
+        affinity: usize,
+        priority_class: u32,
+        scheduling_class: u32,
+    }
+
+    #[repr(C)]
+    #[derive(Default)]
+    struct IoCounters {
+        counts: [u64; 6],
+    }
+
+    #[repr(C)]
+    #[derive(Default)]
+    struct ExtendedLimits {
+        basic: BasicLimits,
+        io: IoCounters,
+        process_memory_limit: usize,
+        job_memory_limit: usize,
+        peak_process_memory_used: usize,
+        peak_job_memory_used: usize,
+    }
+
+    #[repr(C)]
+    #[derive(Default)]
+    struct BasicAccounting {
+        total_user_time: i64,
+        total_kernel_time: i64,
+        this_period_total_user_time: i64,
+        this_period_total_kernel_time: i64,
+        total_page_fault_count: u32,
+        total_processes: u32,
+        active_processes: u32,
+        total_terminated_processes: u32,
+    }
+
+    const JOB_OBJECT_BASIC_ACCOUNTING_INFORMATION: i32 = 1;
+    const JOB_OBJECT_EXTENDED_LIMIT_INFORMATION: i32 = 9;
+    const JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE: u32 = 0x2000;
+
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn CreateJobObjectW(attributes: *mut c_void, name: *const u16) -> Handle;
+        fn SetInformationJobObject(job: Handle, class: i32, info: *const c_void, len: u32) -> i32;
+        fn QueryInformationJobObject(job: Handle, class: i32, info: *mut c_void, len: u32, ret: *mut u32) -> i32;
+        fn AssignProcessToJobObject(job: Handle, process: Handle) -> i32;
+        fn TerminateJobObject(job: Handle, exit_code: u32) -> i32;
+        fn CloseHandle(handle: Handle) -> i32;
+    }
+
+    pub struct Job(Handle);
+
+    // SAFETY: a job handle may be used and closed from any thread.
+    unsafe impl Send for Job {}
+
+    impl Job {
+        /// A kill-on-close job holding `child`. Processes it started before
+        /// this call are not included.
+        pub fn for_child(child: &std::process::Child) -> Option<Self> {
+            // SAFETY: plain Win32 calls with valid pointers and sizes; the
+            // handle is closed in Drop.
+            unsafe {
+                let handle = CreateJobObjectW(std::ptr::null_mut(), std::ptr::null());
+                if handle.is_null() {
+                    return None;
+                }
+                let job = Job(handle);
+                let mut limits = ExtendedLimits::default();
+                limits.basic.limit_flags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+                let ok = SetInformationJobObject(
+                    handle,
+                    JOB_OBJECT_EXTENDED_LIMIT_INFORMATION,
+                    (&limits as *const ExtendedLimits).cast(),
+                    std::mem::size_of::<ExtendedLimits>() as u32,
+                ) != 0
+                    && AssignProcessToJobObject(handle, child.as_raw_handle() as Handle) != 0;
+                ok.then_some(job)
+            }
+        }
+
+        pub fn active_processes(&self) -> u32 {
+            let mut info = BasicAccounting::default();
+            // SAFETY: valid job handle and a correctly sized buffer.
+            let ok = unsafe {
+                QueryInformationJobObject(
+                    self.0,
+                    JOB_OBJECT_BASIC_ACCOUNTING_INFORMATION,
+                    (&mut info as *mut BasicAccounting).cast(),
+                    std::mem::size_of::<BasicAccounting>() as u32,
+                    std::ptr::null_mut(),
+                )
+            } != 0;
+            if ok { info.active_processes } else { 0 }
+        }
+
+        pub fn terminate(&self) {
+            // SAFETY: valid job handle.
+            unsafe {
+                TerminateJobObject(self.0, 1);
+            }
+        }
+    }
+
+    impl Drop for Job {
+        fn drop(&mut self) {
+            // SAFETY: the handle came from CreateJobObjectW and is closed once.
+            unsafe {
+                CloseHandle(self.0);
+            }
+        }
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn output_keeps_head_and_tail() {
+        let mut captured = Captured::default();
+        let small = b"short output\n";
+        captured.push(small);
+        assert_eq!(captured.text(), "short output\n");
+
+        let mut captured = Captured::default();
+        captured.push(b"FIRST LINE\n");
+        for _ in 0..10_000 {
+            captured.push(b"middle middle middle\n");
+        }
+        captured.push(b"error: the real problem\n");
+        let text = captured.text();
+        assert!(text.starts_with("FIRST LINE"));
+        assert!(text.ends_with("error: the real problem\n"));
+        assert!(text.contains("bytes of output cut"));
+        assert!(text.len() <= MAX_OUTPUT_BYTES + 100);
+    }
+
+    #[test]
+    fn stop_after_seconds_is_read_and_clamped() {
+        assert_eq!(stop_after_arg(&json!({"stop_after_seconds": 15})), Some(Duration::from_secs(15)));
+        assert_eq!(stop_after_arg(&json!({"stop_after_seconds": "10"})), Some(Duration::from_secs(10)));
+        assert_eq!(stop_after_arg(&json!({"stop_after_seconds": 0})), Some(Duration::from_secs(1)));
+        assert_eq!(stop_after_arg(&json!({"stop_after_seconds": 9999})), Some(COMMAND_TIMEOUT));
+        assert_eq!(stop_after_arg(&json!({"program": "ls"})), None);
+    }
+
+    /// True while a process whose command line contains `pattern` exists.
+    #[cfg(unix)]
+    fn running(pattern: &str) -> bool {
+        // Orphans are reaped by init a moment after they die.
+        let started = Instant::now();
+        loop {
+            let found = Command::new("pgrep").args(["-x", "-f", pattern]).output().is_ok_and(|o| o.status.success());
+            if !found || started.elapsed() > Duration::from_secs(1) {
+                return found;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    }
+
+    #[cfg(unix)]
+    fn limited(timeout: u64, stop_after: Option<u64>, cancel: &Cancel) -> Limits {
+        Limits {
+            timeout: Duration::from_secs(timeout),
+            stop_after: stop_after.map(Duration::from_secs),
+            cancel: cancel.clone(),
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn background_children_do_not_hold_the_call() {
+        let (dir, sandbox) = temp_sandbox();
+        let started = Instant::now();
+        let call = call("run_command", json!({"program": "sh", "args": ["-c", "sleep 301.731 & echo started"]}));
+        let out = execute_limited(&call, &sandbox, &limited(30, None, &Cancel::new()));
+        assert!(started.elapsed() < Duration::from_secs(5), "took {:?}", started.elapsed());
+        assert!(out.starts_with("Exit code: 0") && out.contains("started"), "{out}");
+        assert!(out.contains("left running in the background were stopped"), "{out}");
+        assert!(!running("sleep 301.731"));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn timeout_stops_the_whole_group() {
+        let (dir, sandbox) = temp_sandbox();
+        let started = Instant::now();
+        // dash forks for `cd . && ...`, so sleep is a grandchild.
+        let call = call("run_command", json!({"program": "sh", "args": ["-c", "cd . && sleep 302.731"]}));
+        let out = execute_limited(&call, &sandbox, &limited(1, None, &Cancel::new()));
+        assert!(started.elapsed() < Duration::from_secs(4), "took {:?}", started.elapsed());
+        assert!(out.starts_with("Timed out after 1 seconds"), "{out}");
+        assert!(!running("sleep 302.731"));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn stop_after_seconds_reports_still_running() {
+        let (dir, sandbox) = temp_sandbox();
+        let started = Instant::now();
+        let call = call("run_command", json!({"program": "sh", "args": ["-c", "echo up; sleep 303.731 | cat"]}));
+        let out = execute_limited(&call, &sandbox, &limited(30, Some(1), &Cancel::new()));
+        let took = started.elapsed();
+        assert!(took >= Duration::from_secs(1) && took < Duration::from_secs(4), "took {took:?}");
+        assert!(out.starts_with("Still running after 1 s"), "{out}");
+        assert!(out.contains("up"), "{out}");
+        assert!(!running("sleep 303.731"));
+
+        // A program that exits early reports its exit code as usual.
+        let call = super::tests::call("run_command", json!({"program": "sh", "args": ["-c", "echo boom >&2; exit 3"], "stop_after_seconds": 15}));
+        let started = Instant::now();
+        let out = execute(&call, &sandbox);
+        assert!(started.elapsed() < Duration::from_secs(3));
+        assert!(out.starts_with("Exit code: 3") && out.contains("boom"), "{out}");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn cancel_stops_a_running_command() {
+        let (dir, sandbox) = temp_sandbox();
+        let cancel = Cancel::new();
+        let trigger = cancel.clone();
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(500));
+            trigger.cancel();
+        });
+        let started = Instant::now();
+        let call = call("run_command", json!({"program": "sh", "args": ["-c", "sleep 304.731 & sleep 305.731"]}));
+        let out = execute_with(&call, &sandbox, &cancel);
+        assert!(started.elapsed() < Duration::from_secs(4), "took {:?}", started.elapsed());
+        assert!(out.starts_with("Stopped by the user"), "{out}");
+        assert!(!running("sleep 304.731") && !running("sleep 305.731"));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
 
     fn temp_sandbox() -> (PathBuf, Sandbox) {
         let dir = std::env::temp_dir().join(format!("vkllm-tools-{}", uuid::Uuid::new_v4()));
