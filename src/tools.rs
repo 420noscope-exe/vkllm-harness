@@ -43,10 +43,177 @@ pub struct ToolCall {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(from = "RawFunctionCall")]
 pub struct FunctionCall {
     pub name: String,
-    #[serde(default)]
     pub arguments: Value,
+}
+
+/// A function call exactly as the server sent it, before [`normalize_arguments`].
+#[derive(Deserialize)]
+struct RawFunctionCall {
+    name: String,
+    #[serde(default)]
+    arguments: Value,
+}
+
+impl From<RawFunctionCall> for FunctionCall {
+    fn from(raw: RawFunctionCall) -> Self {
+        FunctionCall::new(raw.name, raw.arguments)
+    }
+}
+
+impl FunctionCall {
+    pub fn new(name: impl Into<String>, arguments: Value) -> Self {
+        let name = name.into();
+        let arguments = normalize_arguments(&name, arguments);
+        FunctionCall { name, arguments }
+    }
+}
+
+/// Models don't all send arguments the way the tool schema asks. Some send
+/// them as a JSON string (sometimes encoded twice), and some use other names,
+/// like `command` or `cmd` for `program`, a whole command line in one string,
+/// or `args` as one string. This turns those into the schema's shape.
+fn normalize_arguments(name: &str, arguments: Value) -> Value {
+    let mut arguments = arguments;
+    for _ in 0..2 {
+        match &arguments {
+            Value::String(text) => match serde_json::from_str::<Value>(text.trim()) {
+                Ok(parsed) => arguments = parsed,
+                Err(_) if name == "run_command" => arguments = json!({ "program": text }),
+                Err(_) => break,
+            },
+            _ => break,
+        }
+    }
+    if arguments.is_null() {
+        arguments = json!({});
+    }
+    // Some models wrap the arguments once more, as {"arguments": {...}} or {"parameters": {...}}.
+    if let Some(obj) = arguments.as_object() {
+        if obj.len() == 1 {
+            if let Some(inner) = obj.get("arguments").or_else(|| obj.get("parameters")).or_else(|| obj.get("input")) {
+                if inner.is_object() || inner.is_string() {
+                    return normalize_arguments(name, inner.clone());
+                }
+            }
+        }
+    }
+    let Value::Object(mut obj) = arguments else { return arguments };
+    let mut rename = |to: &str, from: &[&str]| {
+        if obj.get(to).map_or(true, |v| v.is_null() || v.as_str() == Some("")) {
+            for alias in from {
+                if let Some(v) = obj.remove(*alias) {
+                    obj.insert(to.to_string(), v);
+                    break;
+                }
+            }
+        }
+    };
+    match name {
+        "run_command" => {
+            rename("program", &["command", "cmd", "executable", "exe", "program_name", "binary", "bin", "command_line", "commandline", "shell_command", "script"]);
+            rename("args", &["arguments", "argv", "arg", "params", "parameters", "command_args", "program_args"]);
+            rename("working_dir", &["cwd", "workdir", "working_directory", "dir", "directory", "path", "folder"]);
+            rename("stop_after_seconds", &["stop_after", "timeout", "timeout_seconds"]);
+            normalize_command(&mut obj);
+        }
+        "read_file" | "write_file" | "list_directory" => {
+            rename("path", &["file", "file_path", "filepath", "filename", "dir", "directory", "folder"]);
+            rename("content", &["contents", "text", "data", "body"]);
+        }
+        "web_search" => rename("query", &["q", "search", "search_query", "term"]),
+        "fetch_url" | "read_search_result" => rename("url", &["link", "href", "uri", "address"]),
+        _ => {}
+    }
+    Value::Object(obj)
+}
+
+/// Splits `program` given as a list or a whole command line into
+/// `program` and `args`, and `args` given as one string into a list.
+fn normalize_command(obj: &mut serde_json::Map<String, Value>) {
+    // "program": ["ls", "-la"]
+    if let Some(Value::Array(list)) = obj.get("program").cloned() {
+        let mut words = list.into_iter().map(|v| v.as_str().map(str::to_string).unwrap_or_else(|| v.to_string()));
+        obj.insert("program".into(), Value::String(words.next().unwrap_or_default()));
+        let mut rest: Vec<Value> = words.map(Value::String).collect();
+        if let Some(Value::Array(extra)) = obj.get("args") {
+            rest.extend(extra.iter().cloned());
+        }
+        if !rest.is_empty() {
+            obj.insert("args".into(), Value::Array(rest));
+        }
+    }
+    let has_args = obj.get("args").map_or(false, |a| a.as_array().map_or(true, |l| !l.is_empty()));
+    // "args": "-la /tmp"
+    if let Some(Value::String(line)) = obj.get("args").cloned() {
+        let list = split_command_line(&line).unwrap_or_else(|| vec![line.clone()]);
+        obj.insert("args".into(), json!(list));
+    }
+    // "program": "ls -la" with no args.
+    if !has_args {
+        if let Some(line) = obj.get("program").and_then(Value::as_str).map(str::trim).map(str::to_string) {
+            if line.contains(char::is_whitespace) {
+                let (program, args) = match split_command_line(&line) {
+                    Some(words) => {
+                        let mut words = words.into_iter();
+                        (words.next().unwrap_or_default(), words.collect::<Vec<_>>())
+                    }
+                    None if cfg!(windows) => ("cmd".into(), vec!["/C".into(), line.clone()]),
+                    None => ("sh".into(), vec!["-c".into(), line.clone()]),
+                };
+                obj.insert("program".into(), Value::String(program));
+                obj.insert("args".into(), json!(args));
+            }
+        }
+    }
+}
+
+/// Splits a simple command line into words, honoring quotes. Returns `None`
+/// when it uses shell features (pipes, redirection, `&&`, variables ...),
+/// which need a real shell.
+fn split_command_line(line: &str) -> Option<Vec<String>> {
+    let mut words = Vec::new();
+    let mut word = String::new();
+    let mut in_word = false;
+    let mut quote: Option<char> = None;
+    let mut chars = line.chars();
+    while let Some(c) = chars.next() {
+        match quote {
+            Some(q) if c == q => quote = None,
+            Some('"') if c == '\\' => match chars.next() {
+                Some(n) => word.push(n),
+                None => word.push(c),
+            },
+            Some(_) => word.push(c),
+            None => match c {
+                '\'' | '"' => {
+                    quote = Some(c);
+                    in_word = true;
+                }
+                c if c.is_whitespace() => {
+                    if in_word {
+                        words.push(std::mem::take(&mut word));
+                        in_word = false;
+                    }
+                }
+                '|' | '&' | ';' | '<' | '>' | '$' | '`' | '*' | '?' | '(' | ')' | '{' | '}' | '~' | '\n' => return None,
+                '\\' if !cfg!(windows) => return None,
+                c => {
+                    word.push(c);
+                    in_word = true;
+                }
+            },
+        }
+    }
+    if quote.is_some() {
+        return None;
+    }
+    if in_word {
+        words.push(word);
+    }
+    Some(words)
 }
 
 impl ToolCall {
@@ -195,7 +362,7 @@ pub fn parse_gemma_reply(content: &str) -> (String, Vec<ToolCall>, bool) {
         let body = &rest[start + "call:".len() + name.len()..];
         match gemma_object(body) {
             Some((arguments, used)) => {
-                calls.push(ToolCall { function: FunctionCall { name: name.to_string(), arguments } });
+                calls.push(ToolCall { function: FunctionCall::new(name, arguments) });
                 rest = &body[used..];
             }
             None => {
@@ -267,7 +434,7 @@ fn parse_block(block: &str) -> Option<ToolCall> {
         let value: Value = serde_json::from_str(block).ok()?;
         let name = value.get("name")?.as_str()?.to_string();
         let arguments = value.get("arguments").cloned().unwrap_or_else(|| json!({}));
-        return Some(ToolCall { function: FunctionCall { name, arguments } });
+        return Some(ToolCall { function: FunctionCall::new(name, arguments) });
     }
     let after = block.strip_prefix("<function=")?;
     let name_end = after.find('>')?;
@@ -289,7 +456,7 @@ fn parse_block(block: &str) -> Option<ToolCall> {
         arguments.insert(key, value);
         body = &value_part[(value_end + "</parameter>".len()).min(value_part.len())..];
     }
-    Some(ToolCall { function: FunctionCall { name, arguments: Value::Object(arguments) } })
+    Some(ToolCall { function: FunctionCall::new(name, Value::Object(arguments)) })
 }
 
 /// Most characters of a fetched page that go back to the model.
@@ -1509,6 +1676,32 @@ mod tests {
 
     fn call(name: &str, arguments: Value) -> ToolCall {
         ToolCall { function: FunctionCall { name: name.into(), arguments } }
+    }
+
+    fn parsed(name: &str, arguments: Value) -> Value {
+        serde_json::from_value::<ToolCall>(json!({"function": {"name": name, "arguments": arguments}})).unwrap().function.arguments
+    }
+
+    #[test]
+    fn tolerant_run_command_arguments() {
+        assert_eq!(parsed("run_command", json!({"command": "ls"}))["program"], "ls");
+        let a = parsed("run_command", json!({"cmd": "ls -la \"my dir\""}));
+        assert_eq!(a["program"], "ls");
+        assert_eq!(a["args"], json!(["-la", "my dir"]));
+        let a = parsed("run_command", json!("{\"command\": \"cargo build\", \"cwd\": \"x\"}"));
+        assert_eq!(a["program"], "cargo");
+        assert_eq!(a["args"], json!(["build"]));
+        assert_eq!(a["working_dir"], "x");
+        let a = parsed("run_command", json!({"command": ["git", "status"]}));
+        assert_eq!(a["program"], "git");
+        assert_eq!(a["args"], json!(["status"]));
+        let a = parsed("run_command", json!({"program": "ls", "args": "-F src"}));
+        assert_eq!(a["args"], json!(["-F", "src"]));
+        let a = parsed("run_command", json!({"command": "ls | wc -l"}));
+        assert_eq!(a["args"][1], "ls | wc -l");
+        let a = parsed("run_command", json!({"arguments": {"command": "pwd"}}));
+        assert_eq!(a["program"], "pwd");
+        assert_eq!(parsed("run_command", json!({"program": "ls", "args": ["-F"]})), json!({"program": "ls", "args": ["-F"]}));
     }
 
     #[test]
