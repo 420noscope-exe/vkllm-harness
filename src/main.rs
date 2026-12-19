@@ -13,5 +13,7 @@ fn main() -> iced::Result {
         .theme(app::App::theme)
         .subscription(app::App::subscription)
         .window_size(iced::Size::new(1200.0, 800.0))
+        // App::update handles closing, so running commands are stopped first.
+        .exit_on_close_request(false)
         .run()
 }

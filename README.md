@@ -72,7 +72,18 @@ Runs on Linux, macOS and Windows.
 - On Linux, commands start with `no_new_privs`, so setuid programs can't gain
   privileges. On Windows, programs that need elevation fail instead of
   showing a UAC prompt.
-- Commands get no stdin, stop after 120 seconds, and output is capped at 32 KB.
+- Commands get no stdin, stop after 120 seconds, and output is capped at 32 KB
+  (the first 4 KB and the last 28 KB, so errors at the end are kept).
+- Each command runs in its own process group (a job object on Windows). When
+  it exits, times out, or you press Stop, delete the chat or close the
+  window, everything it started is stopped too, so a window or server left
+  behind (for example by `sh -c "cargo run &"`) can't keep the chat waiting.
+  If the harness itself is killed, its commands die with it.
+- GUI apps and servers never exit on their own, so `run_command` takes an
+  optional `stop_after_seconds` (1-120): the program is stopped after that
+  long and the model is told it was still running, which shows it started
+  without crashing. The model can't see or click the window; it should check
+  behaviour with builds and tests.
 - This is a guard against mistakes, not a full sandbox: a program you allow
   can still read files outside the folder by itself. Keep "Ask before
   running" on for models you don't trust.
