@@ -16,6 +16,9 @@ Runs on Linux, macOS and Windows.
   to about eight lines, then scrolls with a scrollbar. Pasted text keeps its line breaks.
 - **Chat view**: replies stream in from `/api/chat` and render as markdown
   (headings, lists, code blocks, tables, links). Stop ends a reply early.
+  Drag over any text in the chat to select it, across messages too, and
+  copy with Ctrl+C. Double-click selects a word, triple-click a line, and
+  Shift+click extends the selection.
 - **Attachments**: "+ > Attach files…", dragging files onto the window, or
   passing file paths on the command line. Images (png, jpg, webp, gif, bmp,
   up to 20 MB) go to vision models; text files (up to 1 MB) are sent inline.
@@ -172,6 +175,7 @@ cargo run --example context_check -- localhost:11434 gemma4:26b
 - `src/tools.rs`: the model's tools and the folder and elevation checks.
 - `src/search.rs`: the local-search client.
 - `src/web.rs`: fetching pages, HTML to Markdown, the public-address check.
+- `src/selectable.rs`: chat text the mouse can select.
 - `src/app.rs`: Iced state, update logic and views (the binary).
 - `src/lib.rs`: everything else, also used by `examples/live_check.rs`.
 

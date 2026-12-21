@@ -2,6 +2,7 @@
 // Copyright (C) 2026 Pasquale Nicola Popolizio
 //! Application state, update logic and views.
 
+use crate::selectable;
 use vkllm_harness::api::{Attachment, ChatEvent, ChatMessage, Client, ImageOptions, ModelInfo, ModelKind, Role};
 use vkllm_harness::attach;
 use vkllm_harness::context::{self, Compaction};
@@ -169,8 +170,6 @@ pub struct App {
     url_input: Option<String>,
     /// A page the user added is being fetched.
     fetching_url: bool,
-    /// Chat shown as selectable plain text, one editor per message.
-    select_mode: Option<(Uuid, Vec<text_editor::Content>)>,
     /// Context window of each model, in tokens, as the server reported it.
     context_lengths: HashMap<String, u32>,
     /// The open chat's compaction summary is shown.
@@ -226,8 +225,6 @@ pub enum Message {
     AddFolderFromComposer,
     NewSessionFolderChosen(Option<PathBuf>),
     RemovePendingFolder(usize),
-    ToggleSelectMode,
-    SelectAction(usize, text_editor::Action),
     CopyText(usize),
     FilesChosen(Vec<PathBuf>),
     AttachmentsLoaded(Vec<Result<Attachment, String>>),
@@ -282,7 +279,6 @@ impl App {
             pending_search: true,
             url_input: None,
             fetching_url: false,
-            select_mode: None,
             context_lengths: HashMap::new(),
             show_summary: false,
             error: None,
@@ -718,12 +714,10 @@ impl App {
     pub fn update(&mut self, message: Message) -> Task<Message> {
         match message {
             Message::NewSessionClicked => {
-                self.select_mode = None;
                 self.screen = Screen::NewSession;
                 Task::none()
             }
             Message::SessionSelected(id) => {
-                self.select_mode = None;
                 self.ensure_rendered(id);
                 self.screen = Screen::Chat(id);
                 self.chat_input = text_editor::Content::new();
@@ -905,9 +899,6 @@ impl App {
                 }
                 match event {
                     ChatEvent::Delta(delta) => {
-                        if self.select_mode.as_ref().is_some_and(|(s, _)| *s == id) {
-                            self.select_mode = None;
-                        }
                         if let Some(last) = self.session_mut(id).and_then(|s| s.messages.last_mut()) {
                             last.content.push_str(&delta);
                         }
@@ -1230,26 +1221,6 @@ impl App {
             Message::RemovePendingFolder(index) => {
                 if index < self.pending_folders.len() {
                     self.pending_folders.remove(index);
-                }
-                Task::none()
-            }
-            Message::ToggleSelectMode => {
-                self.select_mode = match (&self.select_mode, self.screen) {
-                    (None, Screen::Chat(id)) => self.session(id).map(|s| {
-                        let editors = s.messages.iter().map(|m| text_editor::Content::with_text(&m.content)).collect();
-                        (id, editors)
-                    }),
-                    _ => None,
-                };
-                Task::none()
-            }
-            Message::SelectAction(index, action) => {
-                // Read-only: allow selecting, scrolling and copying, never edits.
-                if !action.is_edit()
-                    && let Some((_, editors)) = self.select_mode.as_mut()
-                    && let Some(editor) = editors.get_mut(index)
-                {
-                    editor.perform(action);
                 }
                 Task::none()
             }
@@ -1680,14 +1651,7 @@ impl App {
             if let Some(compaction) = compacted_at.filter(|c| c.upto == i) {
                 messages = messages.push(self.compaction_note(compaction));
             }
-            let selectable = self.select_mode.as_ref().filter(|(s, _)| *s == id).and_then(|(_, e)| e.get(i));
-            let body: Element<'_, Message> = if let Some(editor) = selectable {
-                if message.content.is_empty() {
-                    space().into()
-                } else {
-                    text_editor(editor).on_action(move |action| Message::SelectAction(i, action)).into()
-                }
-            } else { match message.role {
+            let body: Element<'_, Message> = match message.role {
                 Role::User => {
                     let images = rendered.and_then(|r| r.get(i)).map(|r| r.images.as_slice()).unwrap_or_default();
                     let files = message.attachments.iter().filter(|a| matches!(a, Attachment::File { .. }));
@@ -1702,7 +1666,7 @@ impl App {
                         body = body.push(text(format!("Attached {kind}: {}", file.name())).size(13));
                     }
                     if !message.content.is_empty() {
-                        body = body.push(text(&message.content));
+                        body = body.push(selectable::plain(&message.content));
                     }
                     body.into()
                 }
@@ -1711,7 +1675,7 @@ impl App {
                     let mut body = column![].spacing(10);
                     match rendered.and_then(|r| r.get(i)) {
                         Some(r) if !message.content.is_empty() => {
-                            body = body.push(markdown::view(r.markdown.items(), &theme).map(Message::LinkClicked));
+                            body = body.push(selectable::markdown(r.markdown.items(), &theme).map(Message::LinkClicked));
                         }
                         _ if message.tool_calls.is_empty()
                             && streaming
@@ -1721,7 +1685,7 @@ impl App {
                             body = body.push(text("Thinking…").style(text::secondary));
                         }
                         _ if message.content.is_empty() => {}
-                        _ => body = body.push(text(&message.content)),
+                        _ => body = body.push(selectable::plain(&message.content)),
                     }
                     if let Some(r) = rendered.and_then(|r| r.get(i)) {
                         for (k, handle) in r.images.iter().enumerate() {
@@ -1754,14 +1718,20 @@ impl App {
                     }
                     body.into()
                 }
-            }};
+            };
             let bubble = match message.role {
                 Role::User => container(body).padding([10, 14]).style(container::primary).max_width(640),
                 _ => container(body).padding([4, 0]).width(Fill),
             };
             let finished = !(streaming && i + 1 == session.messages.len());
-            let copy = (message.role == Role::Assistant && !message.content.is_empty() && finished).then(|| {
-                button(text("Copy").size(12)).style(button::text).padding([2, 6]).on_press(Message::CopyText(i))
+            let copy = match message.role {
+                Role::Assistant if !message.content.is_empty() && finished => Some("Copy"),
+                // Selecting can't reach the lines that aren't shown.
+                Role::Tool if message.content.lines().count() > TOOL_OUTPUT_LINES => Some("Copy full output"),
+                _ => None,
+            };
+            let copy = copy.map(|label| {
+                button(text(label).size(12)).style(button::text).padding([2, 6]).on_press(Message::CopyText(i))
             });
             messages = messages.push(match message.role {
                 Role::User => Element::from(container(bubble).align_right(Fill)),
@@ -1783,9 +1753,6 @@ impl App {
         let header = row![
             text(&session.title).size(18).width(Fill),
             text(&session.model).size(13).style(text::secondary),
-            button(text(if self.select_mode.is_some() { "Done selecting" } else { "Select text" }).size(13))
-                .style(if self.select_mode.is_some() { button::primary } else { button::secondary })
-                .on_press(Message::ToggleSelectMode),
             button(text(if self.show_chat_settings { "Hide settings" } else { "Chat settings" }).size(13))
                 .style(button::secondary)
                 .on_press(Message::ToggleChatSettings),
@@ -1811,7 +1778,7 @@ impl App {
         column![
             header,
             rule::horizontal(1),
-            scrollable(container(messages).center_x(Fill)).anchor_bottom().height(Fill).width(Fill),
+            scrollable(selectable::area(id, container(messages).center_x(Fill))).anchor_bottom().height(Fill).width(Fill),
             container(
                 container(
                     column![].push(self.view_url_input()).push(self.view_pending()).push(input).spacing(8),
@@ -1903,7 +1870,7 @@ impl App {
         ]
         .spacing(6);
         if self.show_summary {
-            note = note.push(container(text(&compaction.summary).size(13)).padding([8, 12]).style(container::rounded_box));
+            note = note.push(container(selectable::plain(&compaction.summary).size(13)).padding([8, 12]).style(container::rounded_box));
         }
         note.into()
     }
@@ -2141,7 +2108,7 @@ fn search_client(settings: &Settings) -> search::Client {
 
 /// One tool call in the chat, with Allow/Deny buttons when it is waiting.
 fn tool_call_card(call: &ToolCall, waiting: bool, running: bool) -> Element<'_, Message> {
-    let mut card = column![text(call.summary()).font(iced::Font::MONOSPACE).size(13)].spacing(8);
+    let mut card = column![selectable::plain(call.summary()).font(iced::Font::MONOSPACE).size(13)].spacing(8);
     if running {
         card = card.push(text("Running…").size(12).style(text::secondary));
     }
@@ -2160,15 +2127,17 @@ fn tool_call_card(call: &ToolCall, waiting: bool, running: bool) -> Element<'_, 
     container(card).padding([8, 12]).width(Fill).style(container::bordered_box).into()
 }
 
+/// How many lines of a tool's output the chat shows.
+const TOOL_OUTPUT_LINES: usize = 12;
+
 /// A tool's output, cut to the first lines so long logs don't flood the chat.
 fn tool_output(output: &str) -> Element<'_, Message> {
-    const MAX_LINES: usize = 12;
     let lines: Vec<&str> = output.lines().collect();
-    let mut shown = lines.iter().take(MAX_LINES).copied().collect::<Vec<_>>().join("\n");
-    if lines.len() > MAX_LINES {
-        shown.push_str(&format!("\n… {} more lines", lines.len() - MAX_LINES));
+    let mut shown = lines.iter().take(TOOL_OUTPUT_LINES).copied().collect::<Vec<_>>().join("\n");
+    if lines.len() > TOOL_OUTPUT_LINES {
+        shown.push_str(&format!("\n… {} more lines", lines.len() - TOOL_OUTPUT_LINES));
     }
-    container(text(shown).font(iced::Font::MONOSPACE).size(12).style(text::secondary))
+    container(selectable::plain(shown).font(iced::Font::MONOSPACE).size(12).style(text::secondary))
         .padding([6, 12])
         .width(Fill)
         .style(container::rounded_box)
