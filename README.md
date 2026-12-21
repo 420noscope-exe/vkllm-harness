@@ -7,7 +7,8 @@ Runs on Linux, macOS and Windows.
 ## What works now
 
 - **Settings** (bottom left): set the server address, such as `127.0.0.1:11434`.
-  `http://` is added if you leave it out. Saving reconnects and reloads models.
+  `http://` is added if you leave it out. Saving (Enter or "Save and connect")
+  reconnects and reloads models, and Settings stays open to show the result.
 - **Left pane**: "New Session +" followed by every saved chat, newest first.
 - **New session view**: greeting, model dropdown (chat models from
   `/api/tags`; image and embedding models are left out), prompt
