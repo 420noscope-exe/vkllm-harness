@@ -3,6 +3,8 @@
 """A tiny stand-in for a vkllm server, for trying the app without one.
 
 Serves /api/tags and a streamed /api/chat that replies with some markdown.
+Chat models report a small context window (4096 tokens) and token counts,
+so the context meter fills and auto-compact runs after a few messages.
 Run: python3 tools/mock_server.py [port]   (default 11434)
 """
 import base64
@@ -34,28 +36,31 @@ fn main() {{
 """
 
 
+CONTEXT_LENGTH = 4096
+
+
 class Handler(BaseHTTPRequestHandler):
     def do_GET(self):
         if self.path == "/api/tags":
-            body = json.dumps({"models": [{"name": "llama3.2:3b"}, {"name": "qwen3:8b"}, {"name": "x/flux2-klein:4b"}, {"name": "mxbai-embed-large:latest"}]}).encode()
-            self.send_response(200)
-            self.send_header("Content-Type", "application/json")
-            self.send_header("Content-Length", str(len(body)))
-            self.end_headers()
-            self.wfile.write(body)
+            self.json({"models": [{"name": "llama3.2:3b"}, {"name": "qwen3:8b"}, {"name": "x/flux2-klein:4b"}, {"name": "mxbai-embed-large:latest"}]})
+        elif self.path == "/api/ps":
+            self.json({"models": []})
         else:
             self.send_error(404)
+
+    def json(self, value):
+        body = json.dumps(value).encode()
+        self.send_response(200)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
 
     def do_POST(self):
         if self.path == "/api/show":
             name = json.loads(self.rfile.read(int(self.headers["Content-Length"])))["model"]
             caps = ["image"] if "flux" in name else ["embedding"] if "embed" in name else ["completion", "tools"]
-            body = json.dumps({"capabilities": caps}).encode()
-            self.send_response(200)
-            self.send_header("Content-Type", "application/json")
-            self.send_header("Content-Length", str(len(body)))
-            self.end_headers()
-            self.wfile.write(body)
+            self.json({"capabilities": caps, "parameters": f"num_ctx {CONTEXT_LENGTH}"})
             return
         if self.path == "/api/generate":
             self.generate()
@@ -66,6 +71,13 @@ class Handler(BaseHTTPRequestHandler):
         request = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
         prompt = request["messages"][-1]["content"]
         last = request["messages"][-1]
+        prompt_tokens = len(json.dumps(request["messages"])) // 4
+        if request.get("stream") is False:
+            # A compaction summary.
+            sys.stderr.write(f"summary model={request['model']} prompt_chars={len(prompt)}\n")
+            summary = "Goal: what the first message asks.\nDone so far: the mock replied a few times.\nNext steps: keep going."
+            self.json({"model": request["model"], "message": {"role": "assistant", "content": summary}, "done": True})
+            return
         sys.stderr.write(
             f"chat model={request['model']} messages={len(request['messages'])} tools={bool(request.get('tools'))} "
             f"roles={[m['role'] for m in request['messages']]} "
@@ -82,7 +94,7 @@ class Handler(BaseHTTPRequestHandler):
             ]
             chunk = {"model": request["model"], "message": {"role": "assistant", "content": "Let me look.", "tool_calls": calls}, "done": False}
             self.wfile.write((json.dumps(chunk) + "\n").encode())
-            self.wfile.write((json.dumps({"model": request["model"], "done": True}) + "\n").encode())
+            self.wfile.write((json.dumps({"model": request["model"], "done": True, "prompt_eval_count": prompt_tokens, "eval_count": 40}) + "\n").encode())
             return
         if last["role"] == "tool":
             prompt = "tool results: " + " | ".join(m["content"].splitlines()[0] for m in request["messages"] if m["role"] == "tool")
@@ -92,7 +104,8 @@ class Handler(BaseHTTPRequestHandler):
             self.wfile.write((json.dumps(chunk) + "\n").encode())
             self.wfile.flush()
             time.sleep(0.01)
-        self.wfile.write((json.dumps({"model": request["model"], "done": True}) + "\n").encode())
+        done = {"model": request["model"], "done": True, "prompt_eval_count": prompt_tokens, "eval_count": len(text) // 4}
+        self.wfile.write((json.dumps(done) + "\n").encode())
 
 
     def generate(self):

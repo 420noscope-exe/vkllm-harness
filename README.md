@@ -59,6 +59,23 @@ Runs on Linux, macOS and Windows.
   with simpler queries (no filler words or version numbers, then fewer words). On for new chats; switch it
   off per chat from "+" or the chat settings pane. Searches never leave the
   search server you set, and need no approval.
+- **Context meter**: between the reply box and Send, a bar shows how much of
+  the model's context window the chat uses (for example `12.3k / 32.8k`).
+  The window size comes from the server: `/api/ps` while the model is
+  loaded (else a `num_ctx` parameter from `/api/show`, or the size saved with
+  the chat). Until the server has reported it, the meter shows only the count.
+  The count is the server's `prompt_eval_count + eval_count` from the last
+  reply plus an estimate (about four characters per token) for messages
+  added since, or the estimate for the whole chat when that is larger: a
+  server that reuses a cached prompt counts only the tokens it read anew.
+  Hover it for the numbers.
+- **Auto-compact**: before a request that would start at 80% of the window or
+  more, the model summarizes the older messages. From then on it is sent your
+  first message word for word (the original task), the summary, and the
+  recent messages (up to a quarter of the window, never splitting a tool call
+  from its results). The saved chat keeps every message; a line in the chat
+  marks where the model's full view starts, with "Show summary". Click the
+  meter to compact sooner.
 
 ### Safety rules for tools
 
@@ -107,7 +124,8 @@ Debian/Ubuntu: `sudo apt install libxkbcommon-x11-0 libwayland-client0 libvulkan
 ## Trying it without a server
 
 `tools/mock_server.py` is a tiny fake server that lists two models and streams
-back a markdown reply:
+back a markdown reply. It reports a 4096-token context window, so the
+context meter fills and auto-compact runs after a few messages:
 
 ```sh
 python3 tools/mock_server.py 18434
@@ -134,12 +152,21 @@ generation, without the UI:
 cargo run --example live_check -- localhost:11434 qwen3-coder:30b x/z-image-turbo:latest
 ```
 
+`examples/context_check.rs` shows what the server reports about a model's
+context window and token counts, and has the model write a compaction
+summary of a made-up tool run:
+
+```sh
+cargo run --example context_check -- localhost:11434 gemma4:26b
+```
+
 ## Layout
 
 - `src/api.rs`: Ollama-compatible client (model list, streamed chat).
 - `src/sampling.rs`: per-model sampling options and context size.
 - `src/store.rs`: settings and chat persistence.
 - `src/attach.rs`: loading attachments.
+- `src/context.rs`: the context meter's count and auto-compact.
 - `src/tools.rs`: the model's tools and the folder and elevation checks.
 - `src/search.rs`: the local-search client.
 - `src/web.rs`: fetching pages, HTML to Markdown, the public-address check.

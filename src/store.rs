@@ -89,6 +89,17 @@ pub struct Session {
     /// Step count for image models; `None` uses the server default.
     #[serde(default)]
     pub image_steps: Option<u32>,
+    /// Older messages the model now sees only as a summary.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub compaction: Option<crate::context::Compaction>,
+    /// The server's token count after the last reply.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub context_usage: Option<crate::context::Usage>,
+    /// The model's context window, last time the server reported it. The
+    /// server only reports it while the model is loaded, so it is kept for
+    /// the next time the chat is opened.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub context_window: Option<u32>,
 }
 
 fn yes() -> bool {
@@ -111,6 +122,9 @@ impl Session {
             search_access: true,
             image_size: None,
             image_steps: None,
+            compaction: None,
+            context_usage: None,
+            context_window: None,
         }
     }
 }
