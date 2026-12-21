@@ -352,11 +352,10 @@ impl Client {
                 model: &model,
                 messages: wire,
                 stream: true,
-                // Gemma, run without a tool template, writes made-up tool
-                // results after its calls; stop it there so the real ones run.
-                options: tool_definitions
-                    .as_ref()
-                    .map(|_| serde_json::json!({ "stop": ["<|tool_response>"] })),
+                // Vendor sampling values and a larger context; with tools,
+                // also stop Gemma where it starts writing made-up tool
+                // results, so the real ones run.
+                options: Some(crate::sampling::chat_options(&model, tool_definitions.is_some())),
                 tools: tool_definitions.as_ref(),
             });
         stream_events(request)
