@@ -4,12 +4,13 @@
 
 use vkllm_harness::api::{Attachment, ChatEvent, ChatMessage, Client, ImageOptions, ModelInfo, ModelKind, Role};
 use vkllm_harness::attach;
+use vkllm_harness::context::{self, Compaction};
 use vkllm_harness::tools::{self, Abilities, Sandbox, ToolCall};
 use vkllm_harness::{search, web};
 use vkllm_harness::store::{Session, Settings, Store, DEFAULT_TOOL_ROUND_LIMIT};
 use iced::widget::{
-    button, checkbox, column, container, image, markdown, pick_list, row, rule, scrollable, space, text, text_editor,
-    text_input,
+    button, checkbox, column, container, image, markdown, pick_list, progress_bar, row, rule, scrollable, space, text,
+    text_editor, text_input, tooltip,
 };
 use iced::{event, task, window, Alignment, Element, Event, Fill, Length, Subscription, Task, Theme};
 use iced_aw::menu::{Item, Menu, MenuBar};
@@ -110,6 +111,9 @@ struct Turn {
     progress: Option<(u32, u32)>,
     /// Whether an empty reply after tool results was already asked again.
     retried: bool,
+    /// The chat was compacted for the round about to start, so it isn't
+    /// compacted again before that round's request.
+    compacted: bool,
 }
 
 enum Phase {
@@ -120,6 +124,9 @@ enum Phase {
     /// Running tool call `n`; the handle stops waiting for it and the
     /// cancel flag stops a command it started.
     Running(usize, task::Handle, tools::Cancel),
+    /// The model is summarizing older messages; the handle stops it. With
+    /// `reply`, a reply is requested once the summary is in.
+    Compacting { handle: task::Handle, reply: bool },
 }
 
 pub struct App {
@@ -161,6 +168,10 @@ pub struct App {
     fetching_url: bool,
     /// Chat shown as selectable plain text, one editor per message.
     select_mode: Option<(Uuid, Vec<text_editor::Content>)>,
+    /// Context window of each model, in tokens, as the server reported it.
+    context_lengths: HashMap<String, u32>,
+    /// The open chat's compaction summary is shown.
+    show_summary: bool,
     error: Option<String>,
 }
 
@@ -225,6 +236,13 @@ pub enum Message {
     UrlFetched(Result<web::Page, String>),
     /// Web access for the open chat, or for the one about to start.
     WebAccessToggled(bool),
+    /// The server said how big a model's context window is.
+    ContextLengthLoaded(String, Option<u32>),
+    /// Compact the chat now (from the context meter).
+    CompactNow(Uuid),
+    /// The model's summary of messages before the given index.
+    Compacted(Uuid, usize, Result<String, String>),
+    ToggleSummary,
 }
 
 impl App {
@@ -262,6 +280,8 @@ impl App {
             url_input: None,
             fetching_url: false,
             select_mode: None,
+            context_lengths: HashMap::new(),
+            show_summary: false,
             error: None,
         };
         // Files passed on the command line (or via "Open with") start out
@@ -342,7 +362,15 @@ impl App {
         let user_message = ChatMessage::user(prompt, attachments);
         self.push_message(id, user_message);
         self.move_to_top(id);
-        self.turn = Some(Turn { session: id, assistant: 0, phase: Phase::Approval(0), rounds: 0, progress: None, retried: false });
+        self.turn = Some(Turn {
+            session: id,
+            assistant: 0,
+            phase: Phase::Approval(0),
+            rounds: 0,
+            progress: None,
+            retried: false,
+            compacted: false,
+        });
         self.start_round(id)
     }
 
@@ -364,6 +392,20 @@ impl App {
             return Task::none();
         };
         let model = session.model.clone();
+        let is_image = self.model_kind(&model) == ModelKind::Image;
+        let already_compacted = self.turn.as_ref().is_some_and(|t| t.compacted);
+        if !is_image
+            && !already_compacted
+            && let Some(length) = self.context_window(session)
+            && context::should_compact(self.context_used(session), length)
+            && let Some(task) = self.start_compaction(id, true)
+        {
+            return task;
+        }
+        let Some(session) = self.session(id) else {
+            self.turn = None;
+            return Task::none();
+        };
         let stream: futures::stream::BoxStream<'static, ChatEvent> = if self.model_kind(&model) == ModelKind::Image {
             // Image models take only the latest prompt.
             let prompt = session.messages.iter().rev().find(|m| m.role == Role::User).map(|m| m.content.clone());
@@ -374,7 +416,7 @@ impl App {
             };
             Box::pin(self.client.generate_image(model, prompt.unwrap_or_default(), options))
         } else {
-            let history = session.messages.clone();
+            let history = context::wire_history(&session.messages, session.compaction.as_ref());
             let abilities = Abilities {
                 folders: !session.allowed_folders.is_empty(),
                 web: session.web_access,
@@ -395,8 +437,65 @@ impl App {
         if let Some(turn) = self.turn.as_mut() {
             turn.assistant = assistant;
             turn.phase = Phase::Streaming(handle);
+            turn.compacted = false;
         }
         task
+    }
+
+    /// Tokens the chat uses, as the context meter shows them.
+    fn context_used(&self, session: &Session) -> u32 {
+        context::tokens_used(&session.messages, session.compaction.as_ref(), session.context_usage)
+    }
+
+    /// The chat model's context window: as the server last reported it, or
+    /// as saved with the chat when the model isn't loaded now.
+    fn context_window(&self, session: &Session) -> Option<u32> {
+        self.context_lengths.get(&session.model).copied().or(session.context_window)
+    }
+
+    /// Asks the server how big the model's context window is.
+    fn load_context_length(&self, model: &str) -> Task<Message> {
+        if model.is_empty() || self.model_kind(model) == ModelKind::Image {
+            return Task::none();
+        }
+        let client = self.client.clone();
+        let model = model.to_string();
+        Task::perform(
+            async move {
+                let length = client.context_length(&model).await;
+                (model, length)
+            },
+            |(model, length)| Message::ContextLengthLoaded(model, length),
+        )
+    }
+
+    /// Has the model summarize the chat's older messages. Returns `None`
+    /// when there is nothing to compact. With `reply`, the turn goes on to
+    /// the model's reply afterwards; without, a new turn is started for the
+    /// compaction alone.
+    fn start_compaction(&mut self, id: Uuid, reply: bool) -> Option<Task<Message>> {
+        let session = self.session(id)?;
+        let length = self.context_window(session)?;
+        let upto = context::plan(&session.messages, session.compaction.as_ref(), length)?;
+        // About three characters per token, leaving half the window for the
+        // instructions and the summary.
+        let max_chars = (length as usize).saturating_mul(3) / 2;
+        let request = context::summary_request(&session.messages, session.compaction.as_ref(), upto, max_chars);
+        let client = self.client.clone();
+        let model = session.model.clone();
+        let (task, handle) = Task::perform(
+            async move { client.complete(&model, &request, Some(length)).await },
+            move |result| Message::Compacted(id, upto, result),
+        )
+        .abortable();
+        let phase = Phase::Compacting { handle, reply };
+        match self.turn.as_mut() {
+            Some(turn) => turn.phase = phase,
+            None => {
+                self.turn = Some(Turn { session: id, assistant: 0, phase, rounds: 0, progress: None, retried: false, compacted: false })
+            }
+        }
+        Some(task)
     }
 
     /// Handles the assistant's tool calls from `index` on: asks for approval,
@@ -580,6 +679,7 @@ impl App {
                 cancel.cancel();
             }
             Phase::Approval(_) => {}
+            Phase::Compacting { handle, .. } => handle.abort(),
         }
         let id = turn.session;
         let empty = self
@@ -624,7 +724,9 @@ impl App {
                 self.ensure_rendered(id);
                 self.screen = Screen::Chat(id);
                 self.chat_input.clear();
-                Task::none()
+                self.show_summary = false;
+                let model = self.session(id).map(|s| s.model.clone()).unwrap_or_default();
+                self.load_context_length(&model)
             }
             Message::SettingsOpened => {
                 self.address_draft = self.settings.server_address.clone();
@@ -770,7 +872,10 @@ impl App {
                 self.rendered.insert(id, Vec::new());
                 self.new_prompt.clear();
                 self.screen = Screen::Chat(id);
-                self.send(id, prompt)
+                self.show_summary = false;
+                let model = self.session(id).map(|s| s.model.clone()).unwrap_or_default();
+                let length = self.load_context_length(&model);
+                Task::batch([self.send(id, prompt), length])
             }
             Message::ChatInputChanged(input) => {
                 self.chat_input = input;
@@ -831,15 +936,25 @@ impl App {
                         }
                         Task::none()
                     }
+                    ChatEvent::Usage { prompt, reply } => {
+                        if let Some(session) = self.session_mut(id) {
+                            let messages = session.messages.len();
+                            session.context_usage = Some(context::Usage { tokens: prompt + reply, messages });
+                        }
+                        Task::none()
+                    }
                     ChatEvent::Done => {
                         self.recover_text_tool_calls(id);
                         self.save(id);
+                        // The window the loaded model really got.
+                        let model = self.session(id).map(|s| s.model.clone()).unwrap_or_default();
+                        let length = self.load_context_length(&model);
                         let has_calls = self
                             .session(id)
                             .and_then(|s| s.messages.last())
                             .is_some_and(|m| !m.tool_calls.is_empty());
                         if has_calls {
-                            return self.next_tool(0);
+                            return Task::batch([self.next_tool(0), length]);
                         }
                         // Some models (nemotron) sometimes end their reply
                         // to a tool result without a word. Ask once more,
@@ -863,14 +978,14 @@ impl App {
                                 if let Some(turn) = self.turn.as_mut() {
                                     turn.retried = true;
                                 }
-                                return self.start_round(id);
+                                return Task::batch([self.start_round(id), length]);
                             }
                             self.error = Some(
                                 "The model stopped without replying to the tool result. Send a message (like \"continue\") to go on.".into(),
                             );
                         }
                         self.finish_turn();
-                        Task::none()
+                        length
                     }
                     ChatEvent::Error(e) => {
                         self.error = Some(e);
@@ -878,6 +993,67 @@ impl App {
                         Task::none()
                     }
                 }
+            }
+            Message::ContextLengthLoaded(model, length) => {
+                let Some(length) = length else {
+                    return Task::none();
+                };
+                let changed: Vec<Uuid> = self
+                    .sessions
+                    .iter_mut()
+                    .filter(|s| s.model == model && s.context_window != Some(length))
+                    .map(|s| {
+                        s.context_window = Some(length);
+                        s.id
+                    })
+                    .collect();
+                for id in changed {
+                    self.save(id);
+                }
+                self.context_lengths.insert(model, length);
+                Task::none()
+            }
+            Message::CompactNow(id) => {
+                if self.turn.is_some() {
+                    return Task::none();
+                }
+                match self.start_compaction(id, false) {
+                    Some(task) => task,
+                    None => {
+                        self.error = Some("There is nothing to compact yet.".into());
+                        Task::none()
+                    }
+                }
+            }
+            Message::Compacted(id, upto, result) => {
+                let reply = match self.turn.as_ref() {
+                    Some(Turn { session, phase: Phase::Compacting { reply, .. }, .. }) if *session == id => *reply,
+                    _ => return Task::none(),
+                };
+                match result.map(|r| context::clean_summary(&r)) {
+                    Ok(summary) if !summary.is_empty() => {
+                        if let Some(session) = self.session_mut(id) {
+                            session.compaction = Some(Compaction { summary, upto });
+                            session.context_usage = None;
+                        }
+                        self.save(id);
+                    }
+                    Ok(_) => self.error = Some("The model returned an empty summary, so the chat wasn't compacted.".into()),
+                    Err(e) => self.error = Some(format!("Couldn't compact the chat: {e}")),
+                }
+                if reply {
+                    if let Some(turn) = self.turn.as_mut() {
+                        turn.compacted = true;
+                    }
+                    self.start_round(id)
+                } else {
+                    self.finish_turn();
+                    Task::none()
+                }
+            }
+            Message::ToggleSummary => {
+                self.show_summary = !self.show_summary;
+                Task::none()
             }
             Message::StopStreaming => {
                 self.finish_turn();
@@ -992,11 +1168,13 @@ impl App {
                 Task::none()
             }
             Message::ChatModelSelected(id, model) => {
+                let length = self.load_context_length(&model);
                 if let Some(session) = self.session_mut(id) {
                     session.model = model;
+                    session.context_window = None;
                 }
                 self.save(id);
-                Task::none()
+                length
             }
             Message::DeleteSession(id) => {
                 if self.is_streaming(id) {
@@ -1492,7 +1670,11 @@ impl App {
         });
 
         let mut messages = column![].spacing(16).padding([16, 24]).max_width(CONTENT_MAX_WIDTH);
+        let compacted_at = session.compaction.as_ref().filter(|c| c.upto < session.messages.len());
         for (i, message) in session.messages.iter().enumerate() {
+            if let Some(compaction) = compacted_at.filter(|c| c.upto == i) {
+                messages = messages.push(self.compaction_note(compaction));
+            }
             let selectable = self.select_mode.as_ref().filter(|(s, _)| *s == id).and_then(|(_, e)| e.get(i));
             let body: Element<'_, Message> = if let Some(editor) = selectable {
                 if message.content.is_empty() {
@@ -1582,6 +1764,17 @@ impl App {
             });
         }
 
+        let compacting = self
+            .turn
+            .as_ref()
+            .is_some_and(|t| t.session == id && matches!(t.phase, Phase::Compacting { .. }));
+        if compacting {
+            messages = messages.push(
+                text("Compacting the chat: the model is summarizing older messages to free up context…")
+                    .style(text::secondary),
+            );
+        }
+
         let header = row![
             text(&session.title).size(18).width(Fill),
             text(&session.model).size(13).style(text::secondary),
@@ -1609,9 +1802,11 @@ impl App {
                 .on_submit(Message::SendChat)
                 .padding(12)
                 .width(Fill),
-            action,
         ]
-        .spacing(8);
+        .push(self.context_meter(session))
+        .push(action)
+        .spacing(8)
+        .align_y(Alignment::Center);
 
         column![
             header,
@@ -1627,6 +1822,90 @@ impl App {
             .padding(16),
         ]
         .into()
+    }
+
+    /// How much of the model's context window the chat uses, shown between
+    /// the reply box and Send. Clicking it compacts the chat.
+    fn context_meter(&self, session: &Session) -> Option<Element<'_, Message>> {
+        if self.model_kind(&session.model) == ModelKind::Image {
+            return None;
+        }
+        let used = self.context_used(session);
+        let length = self.context_window(session);
+        let can_compact = self.turn.is_none()
+            && length.is_some_and(|l| context::plan(&session.messages, session.compaction.as_ref(), l).is_some());
+        let (meter, help): (Element<'_, Message>, String) = match length {
+            Some(length) => {
+                let share = used as f32 / length.max(1) as f32;
+                let style = if share >= context::COMPACT_AT {
+                    progress_bar::danger
+                } else if share >= context::COMPACT_AT * 0.75 {
+                    progress_bar::warning
+                } else {
+                    progress_bar::primary
+                };
+                let meter = column![
+                    progress_bar(0.0..=1.0, share.min(1.0)).length(84).girth(6).style(style),
+                    text(format!("{} / {}", short_count(used), short_count(length))).size(11).style(text::secondary),
+                ]
+                .spacing(3)
+                .align_x(Alignment::Center);
+                let mut help = format!(
+                    "Context: about {} of {} tokens ({:.0}%).\nThe chat is compacted automatically at {:.0}%: \
+                     older messages are summarized and the original request is kept word for word.",
+                    group_digits(used),
+                    group_digits(length),
+                    share * 100.0,
+                    context::COMPACT_AT * 100.0,
+                );
+                if can_compact {
+                    help.push_str("\nClick to compact now.");
+                }
+                (meter.into(), help)
+            }
+            None => (
+                text(format!("{} tokens", short_count(used))).size(11).style(text::secondary).into(),
+                format!(
+                    "Context: about {} tokens. The server reports the model's context window once the model \
+                     is loaded, so the full meter shows after the next reply.",
+                    group_digits(used)
+                ),
+            ),
+        };
+        let meter = button(meter)
+            .style(button::text)
+            .padding([4, 6])
+            .on_press_maybe(can_compact.then_some(Message::CompactNow(session.id)));
+        Some(
+            tooltip(meter, container(text(help).size(13)).padding(8).max_width(320).style(container::rounded_box), tooltip::Position::Top)
+                .into(),
+        )
+    }
+
+    /// The line where a compacted chat's recent messages start.
+    fn compaction_note<'a>(&self, compaction: &'a Compaction) -> Element<'a, Message> {
+        let toggle = button(text(if self.show_summary { "Hide summary" } else { "Show summary" }).size(12))
+            .style(button::text)
+            .padding([2, 6])
+            .on_press(Message::ToggleSummary);
+        let mut note = column![
+            row![
+                rule::horizontal(1),
+                text("Older messages above were compacted. The model sees your first message and a summary instead.")
+                    .size(12)
+                    .style(text::secondary)
+                    .width(Length::Shrink),
+                toggle,
+                rule::horizontal(1),
+            ]
+            .spacing(8)
+            .align_y(Alignment::Center),
+        ]
+        .spacing(6);
+        if self.show_summary {
+            note = note.push(container(text(&compaction.summary).size(13)).padding([8, 12]).style(container::rounded_box));
+        }
+        note.into()
     }
 
     fn view_chat_settings(&self, id: Uuid) -> Element<'_, Message> {
@@ -1825,6 +2104,28 @@ const LEGAL_NOTICE: &str = concat!(
     "It includes open source components under their own licenses (MIT, Apache-2.0, BSD and others); see \
      THIRD-PARTY-LICENSES.md in the source.",
 );
+
+/// A token count in a few characters, like `950`, `12.3k` or `128k`.
+fn short_count(tokens: u32) -> String {
+    match tokens {
+        0..1_000 => tokens.to_string(),
+        1_000..100_000 => format!("{:.1}k", tokens as f32 / 1_000.0),
+        _ => format!("{}k", tokens / 1_000),
+    }
+}
+
+/// A count with thousands separators, like `32,768`.
+fn group_digits(n: u32) -> String {
+    let digits = n.to_string();
+    let mut out = String::new();
+    for (i, c) in digits.chars().enumerate() {
+        if i > 0 && (digits.len() - i).is_multiple_of(3) {
+            out.push(',');
+        }
+        out.push(c);
+    }
+    out
+}
 
 /// The tool round limit as shown in Settings.
 fn round_limit_text(settings: &Settings) -> String {

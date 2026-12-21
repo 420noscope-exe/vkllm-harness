@@ -208,6 +208,9 @@ pub enum ChatEvent {
     ImageProgress { completed: u32, total: u32 },
     /// A generated image, base64-encoded PNG.
     Image(String),
+    /// The server's token counts for the request and the reply; sent just
+    /// before `Done` when the server reports them.
+    Usage { prompt: u32, reply: u32 },
     /// The reply is complete.
     Done,
     /// The request failed; the reply ends here.
@@ -248,6 +251,10 @@ struct ChatChunk {
     total: Option<u32>,
     #[serde(default)]
     done: bool,
+    #[serde(default)]
+    prompt_eval_count: Option<u32>,
+    #[serde(default)]
+    eval_count: Option<u32>,
     #[serde(default)]
     error: Option<String>,
 }
@@ -361,6 +368,83 @@ impl Client {
         stream_events(request)
     }
 
+    /// Gets a whole reply at once, without tools. Used to summarize a chat
+    /// when it is compacted. Pass the context window the model is loaded
+    /// with as `num_ctx`: a request with another size makes the server
+    /// reload the model.
+    pub async fn complete(&self, model: &str, messages: &[ChatMessage], num_ctx: Option<u32>) -> Result<String, String> {
+        #[derive(Deserialize)]
+        struct Reply {
+            #[serde(default)]
+            message: Option<ChunkMessage>,
+            #[serde(default)]
+            error: Option<String>,
+        }
+        let response = self
+            .http
+            .post(format!("{}/api/chat", self.base))
+            .json(&ChatRequest {
+                model,
+                messages: messages.iter().map(ChatMessage::to_wire).collect(),
+                stream: false,
+                tools: None,
+                options: num_ctx.map(|n| serde_json::json!({ "num_ctx": n })),
+            })
+            .send()
+            .await
+            .map_err(|e| format!("Request failed: {e}"))?;
+        let status = response.status();
+        let body = response.text().await.map_err(|e| format!("Connection lost: {e}"))?;
+        let reply: Reply = serde_json::from_str(&body).map_err(|_| format!("Server returned {status}: {body}"))?;
+        if let Some(error) = reply.error {
+            return Err(error);
+        }
+        if !status.is_success() {
+            return Err(format!("Server returned {status}"));
+        }
+        Ok(reply.message.map(|m| m.content).unwrap_or_default())
+    }
+
+    /// The context window the server runs `model` with, in tokens: from
+    /// `/api/ps` while the model is loaded, else the `num_ctx` parameter
+    /// from `/api/show`. `None` when neither says: the model's own maximum
+    /// in `/api/show` can be far larger than the window the server gives it
+    /// (vkllm runs gemma4:26b, trained for 262144, at 32768).
+    pub async fn context_length(&self, model: &str) -> Option<u32> {
+        if let Some(length) = self.loaded_context_length(model).await {
+            return Some(length);
+        }
+        let show: serde_json::Value = self
+            .http
+            .post(format!("{}/api/show", self.base))
+            .json(&serde_json::json!({ "model": model }))
+            .send()
+            .await
+            .ok()?
+            .json()
+            .await
+            .ok()?;
+        context_length_from_show(&show)
+    }
+
+    async fn loaded_context_length(&self, model: &str) -> Option<u32> {
+        let ps: serde_json::Value =
+            self.http.get(format!("{}/api/ps", self.base)).send().await.ok()?.json().await.ok()?;
+        ps.get("models")?
+            .as_array()?
+            .iter()
+            .find(|m| {
+                ["name", "model"]
+                    .iter()
+                    .filter_map(|key| m.get(*key).and_then(serde_json::Value::as_str))
+                    .any(|name| same_model(name, model))
+            })?
+            .get("context_length")?
+            .as_u64()
+            .filter(|&n| n > 0)
+            .map(|n| n.min(u32::MAX as u64) as u32)
+    }
+
     /// Generates an image with a model like flux2-klein or z-image-turbo,
     /// reporting progress per step and ending with `Image` then `Done`.
     pub fn generate_image(
@@ -377,6 +461,24 @@ impl Client {
         }
         stream_events(self.http.post(format!("{}/api/generate", self.base)).json(&body))
     }
+}
+
+/// Reads the `num_ctx` parameter from an `/api/show` reply.
+fn context_length_from_show(show: &serde_json::Value) -> Option<u32> {
+    show.get("parameters").and_then(serde_json::Value::as_str).and_then(|p| {
+        p.lines().find_map(|line| {
+            let mut words = line.split_whitespace();
+            (words.next() == Some("num_ctx")).then(|| words.next()?.parse::<u32>().ok()).flatten()
+        })
+    })
+    .filter(|&n| n > 0)
+}
+
+/// Whether two model names mean the same model: a name without a tag is
+/// the `:latest` one, as `/api/ps` spells it.
+fn same_model(a: &str, b: &str) -> bool {
+    let tagged = |name: &str| if name.contains(':') { name.to_string() } else { format!("{name}:latest") };
+    tagged(a) == tagged(b)
 }
 
 /// Sends a request and turns its NDJSON reply into events. The stream always
@@ -470,6 +572,9 @@ fn parse_line(line: &[u8]) -> Vec<ChatEvent> {
                 events.push(ChatEvent::Image(image));
             }
             if chunk.done {
+                if let Some(prompt) = chunk.prompt_eval_count {
+                    events.push(ChatEvent::Usage { prompt, reply: chunk.eval_count.unwrap_or(0) });
+                }
                 events.push(ChatEvent::Done);
             }
             events
@@ -499,6 +604,34 @@ mod tests {
         assert_eq!(ModelKind::detect("x/flux2-klein:4b", None), ModelKind::Image);
         assert_eq!(ModelKind::detect("nomic-embed-text", None), ModelKind::Embedding);
         assert_eq!(ModelKind::detect("qwen3", None), ModelKind::Chat);
+    }
+
+    #[test]
+    fn reads_context_length() {
+        let show = serde_json::json!({
+            "parameters": "stop \"<end>\"\nnum_ctx 32768",
+            "model_info": { "general.architecture": "gemma3", "gemma3.context_length": 131072 },
+        });
+        assert_eq!(context_length_from_show(&show), Some(32768));
+        // The model's own maximum isn't the server's window.
+        let show = serde_json::json!({ "model_info": { "qwen3.context_length": 40960 } });
+        assert_eq!(context_length_from_show(&show), None);
+        assert_eq!(context_length_from_show(&serde_json::json!({})), None);
+    }
+
+    #[test]
+    fn matches_model_names_with_and_without_tags() {
+        assert!(same_model("nemotron-3.5-lightning", "nemotron-3.5-lightning:latest"));
+        assert!(same_model("gemma4:26b", "gemma4:26b"));
+        assert!(!same_model("gemma4:26b", "gemma4:latest"));
+    }
+
+    #[test]
+    fn reports_usage_before_done() {
+        assert!(matches!(
+            parse_line(br#"{"done":true,"prompt_eval_count":120,"eval_count":30}"#).as_slice(),
+            [ChatEvent::Usage { prompt: 120, reply: 30 }, ChatEvent::Done]
+        ));
     }
 
     #[test]
