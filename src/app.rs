@@ -21,6 +21,8 @@ use uuid::Uuid;
 const SIDEBAR_WIDTH: f32 = 250.0;
 const CHAT_SETTINGS_WIDTH: f32 = 280.0;
 const CONTENT_MAX_WIDTH: f32 = 860.0;
+/// How tall a message box grows before its text scrolls, about eight lines.
+const COMPOSER_MAX_HEIGHT: f32 = 190.0;
 
 /// What the main view is showing.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -142,8 +144,8 @@ pub struct App {
     pending: Vec<Pending>,
     models: Models,
     selected_model: Option<String>,
-    new_prompt: String,
-    chat_input: String,
+    new_prompt: text_editor::Content,
+    chat_input: text_editor::Content,
     address_draft: String,
     search_draft: String,
     search: search::Client,
@@ -194,9 +196,9 @@ pub enum Message {
     RefreshModels,
     ModelsLoaded(Result<Vec<ModelInfo>, String>),
     ModelSelected(String),
-    NewPromptChanged(String),
+    NewPromptAction(text_editor::Action),
     StartSession,
-    ChatInputChanged(String),
+    ChatInputAction(text_editor::Action),
     SendChat,
     Stream(Uuid, ChatEvent),
     StopStreaming,
@@ -270,8 +272,8 @@ impl App {
             pending: Vec::new(),
             models: Models::Loading,
             selected_model: None,
-            new_prompt: String::new(),
-            chat_input: String::new(),
+            new_prompt: text_editor::Content::new(),
+            chat_input: text_editor::Content::new(),
             turn: None,
             show_chat_settings: false,
             pending_folders: Vec::new(),
@@ -723,7 +725,7 @@ impl App {
                 self.select_mode = None;
                 self.ensure_rendered(id);
                 self.screen = Screen::Chat(id);
-                self.chat_input.clear();
+                self.chat_input = text_editor::Content::new();
                 self.show_summary = false;
                 let model = self.session(id).map(|s| s.model.clone()).unwrap_or_default();
                 self.load_context_length(&model)
@@ -849,12 +851,12 @@ impl App {
                 self.selected_model = Some(model);
                 Task::none()
             }
-            Message::NewPromptChanged(prompt) => {
-                self.new_prompt = prompt;
+            Message::NewPromptAction(action) => {
+                self.new_prompt.perform(action);
                 Task::none()
             }
             Message::StartSession => {
-                let prompt = self.new_prompt.trim().to_string();
+                let prompt = self.new_prompt.text().trim().to_string();
                 let Some(model) = self.selected_model.clone() else {
                     self.error = Some("Pick a model first.".into());
                     return Task::none();
@@ -870,26 +872,26 @@ impl App {
                 let id = session.id;
                 self.sessions.insert(0, session);
                 self.rendered.insert(id, Vec::new());
-                self.new_prompt.clear();
+                self.new_prompt = text_editor::Content::new();
                 self.screen = Screen::Chat(id);
                 self.show_summary = false;
                 let model = self.session(id).map(|s| s.model.clone()).unwrap_or_default();
                 let length = self.load_context_length(&model);
                 Task::batch([self.send(id, prompt), length])
             }
-            Message::ChatInputChanged(input) => {
-                self.chat_input = input;
+            Message::ChatInputAction(action) => {
+                self.chat_input.perform(action);
                 Task::none()
             }
             Message::SendChat => {
                 let Screen::Chat(id) = self.screen else {
                     return Task::none();
                 };
-                let prompt = self.chat_input.trim().to_string();
+                let prompt = self.chat_input.text().trim().to_string();
                 if (prompt.is_empty() && self.pending.is_empty()) || self.turn.is_some() {
                     return Task::none();
                 }
-                self.chat_input.clear();
+                self.chat_input = text_editor::Content::new();
                 self.send(id, prompt)
             }
             Message::Stream(id, event) => {
@@ -1628,7 +1630,7 @@ impl App {
     }
 
     fn view_new_session(&self) -> Element<'_, Message> {
-        let has_input = !self.new_prompt.trim().is_empty() || !self.pending.is_empty();
+        let has_input = !self.new_prompt.text().trim().is_empty() || !self.pending.is_empty();
         let can_send = has_input && self.selected_model.is_some() && self.turn.is_none();
         let content = column![
             text(greeting()).size(34),
@@ -1640,16 +1642,18 @@ impl App {
         .push(self.view_pending())
         .push(row![
                 self.attach_button(),
-                text_input("Message the model…", &self.new_prompt)
-                    .on_input(Message::NewPromptChanged)
-                    .on_submit_maybe(can_send.then_some(Message::StartSession))
-                    .padding(12)
-                    .width(Fill),
+                composer(
+                    "Message the model…",
+                    &self.new_prompt,
+                    Message::NewPromptAction,
+                    can_send.then_some(Message::StartSession),
+                ),
                 button(text("Send").align_y(Alignment::Center))
                     .padding([12, 20])
                     .on_press_maybe(can_send.then_some(Message::StartSession)),
             ]
-            .spacing(8))
+            .spacing(8)
+            .align_y(Alignment::End))
         .spacing(18)
         .max_width(CONTENT_MAX_WIDTH);
 
@@ -1789,24 +1793,19 @@ impl App {
         .align_y(Alignment::Center)
         .padding([10, 16]);
 
+        let can_send = (!self.chat_input.text().trim().is_empty() || !self.pending.is_empty()) && self.turn.is_none();
         let action = if streaming {
             button(text("Stop")).style(button::danger).padding([12, 20]).on_press(Message::StopStreaming)
         } else {
-            let can_send = (!self.chat_input.trim().is_empty() || !self.pending.is_empty()) && self.turn.is_none();
             button(text("Send")).padding([12, 20]).on_press_maybe(can_send.then_some(Message::SendChat))
         };
         let input = row![
             self.attach_button(),
-            text_input("Reply…", &self.chat_input)
-                .on_input(Message::ChatInputChanged)
-                .on_submit(Message::SendChat)
-                .padding(12)
-                .width(Fill),
+            composer("Reply…", &self.chat_input, Message::ChatInputAction, can_send.then_some(Message::SendChat)),
+            row![].push(self.context_meter(session)).push(action).spacing(8).align_y(Alignment::Center),
         ]
-        .push(self.context_meter(session))
-        .push(action)
         .spacing(8)
-        .align_y(Alignment::Center);
+        .align_y(Alignment::End);
 
         column![
             header,
@@ -2139,6 +2138,50 @@ fn search_client(settings: &Settings) -> search::Client {
         .with_local_domains(settings.local_domains.clone())
 }
 
+/// A message box that grows with its text: Enter sends, Shift+Enter starts a
+/// new line. `submit` is `None` while there is nothing to send.
+fn composer<'a>(
+    placeholder: &'a str,
+    content: &'a text_editor::Content,
+    on_action: fn(text_editor::Action) -> Message,
+    submit: Option<Message>,
+) -> Element<'a, Message> {
+    let editor = text_editor(content)
+        .placeholder(placeholder)
+        .on_action(on_action)
+        .key_binding(move |press| composer_binding(press, content.selection().is_some(), submit.clone()))
+        .wrapping(text::Wrapping::WordOrGlyph)
+        .padding(12)
+        .max_height(COMPOSER_MAX_HEIGHT);
+    container(editor).width(Fill).into()
+}
+
+/// What a key press does in a message box.
+fn composer_binding(
+    press: text_editor::KeyPress,
+    has_selection: bool,
+    submit: Option<Message>,
+) -> Option<text_editor::Binding<Message>> {
+    use iced::keyboard::{key::Named, Key};
+    use text_editor::{Binding, Motion};
+
+    if !matches!(press.status, text_editor::Status::Focused { .. }) {
+        return None;
+    }
+    match press.key {
+        Key::Named(Named::Enter) if press.modifiers.shift() => Some(Binding::Enter),
+        Key::Named(Named::Enter) => submit.map(Binding::Custom),
+        // The editor has no word delete of its own, unlike a text input.
+        Key::Named(Named::Backspace) if press.modifiers.jump() && !has_selection => {
+            Some(Binding::Sequence(vec![Binding::Select(Motion::WordLeft), Binding::Backspace]))
+        }
+        Key::Named(Named::Delete) if press.modifiers.jump() && !has_selection => {
+            Some(Binding::Sequence(vec![Binding::Select(Motion::WordRight), Binding::Delete]))
+        }
+        _ => Binding::from_key_press(press),
+    }
+}
+
 /// One tool call in the chat, with Allow/Deny buttons when it is waiting.
 fn tool_call_card(call: &ToolCall, waiting: bool, running: bool) -> Element<'_, Message> {
     let mut card = column![text(call.summary()).font(iced::Font::MONOSPACE).size(13)].spacing(8);
@@ -2181,5 +2224,63 @@ fn greeting() -> &'static str {
         5..=11 => "Good morning",
         12..=17 => "Good afternoon",
         _ => "Good evening",
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use iced::keyboard::{key, Key, Modifiers};
+    use text_editor::{Action, Binding, Edit, KeyPress, Status};
+
+    fn press(named: key::Named, code: key::Code, modifiers: Modifiers) -> KeyPress {
+        KeyPress {
+            key: Key::Named(named),
+            modified_key: Key::Named(named),
+            physical_key: key::Physical::Code(code),
+            modifiers,
+            text: None,
+            status: Status::Focused { is_hovered: false },
+        }
+    }
+
+    fn enter(modifiers: Modifiers) -> KeyPress {
+        press(key::Named::Enter, key::Code::Enter, modifiers)
+    }
+
+    #[test]
+    fn shift_enter_adds_a_line_and_enter_sends() {
+        let send = || Some(Message::SendChat);
+        assert!(matches!(composer_binding(enter(Modifiers::SHIFT), false, send()), Some(Binding::Enter)));
+        assert!(matches!(composer_binding(enter(Modifiers::SHIFT), false, None), Some(Binding::Enter)));
+        assert!(matches!(
+            composer_binding(enter(Modifiers::empty()), false, send()),
+            Some(Binding::Custom(Message::SendChat))
+        ));
+        // Nothing to send: Enter must not fall back to adding a line.
+        assert!(composer_binding(enter(Modifiers::empty()), false, None).is_none());
+    }
+
+    #[test]
+    fn unfocused_box_ignores_enter() {
+        let mut key = enter(Modifiers::empty());
+        key.status = Status::Active;
+        assert!(composer_binding(key, false, Some(Message::SendChat)).is_none());
+    }
+
+    #[test]
+    fn word_delete_spares_an_existing_selection() {
+        let key = || press(key::Named::Backspace, key::Code::Backspace, Modifiers::CTRL | Modifiers::ALT);
+        assert!(matches!(composer_binding(key(), false, None), Some(Binding::Sequence(_))));
+        assert!(matches!(composer_binding(key(), true, None), Some(Binding::Backspace)));
+    }
+
+    #[test]
+    fn typed_lines_are_kept_in_the_prompt() {
+        let mut content = text_editor::Content::<iced::Renderer>::with_text("one");
+        content.perform(Action::Move(text_editor::Motion::DocumentEnd));
+        content.perform(Action::Edit(Edit::Enter));
+        content.perform(Action::Edit(Edit::Insert('2')));
+        assert_eq!(content.text().trim(), "one\n2");
     }
 }
