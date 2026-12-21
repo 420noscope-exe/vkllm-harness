@@ -108,6 +108,8 @@ struct Turn {
     rounds: u32,
     /// Image generation progress: steps done and total.
     progress: Option<(u32, u32)>,
+    /// Whether an empty reply after tool results was already asked again.
+    retried: bool,
 }
 
 enum Phase {
@@ -340,7 +342,7 @@ impl App {
         let user_message = ChatMessage::user(prompt, attachments);
         self.push_message(id, user_message);
         self.move_to_top(id);
-        self.turn = Some(Turn { session: id, assistant: 0, phase: Phase::Approval(0), rounds: 0, progress: None });
+        self.turn = Some(Turn { session: id, assistant: 0, phase: Phase::Approval(0), rounds: 0, progress: None, retried: false });
         self.start_round(id)
     }
 
@@ -837,11 +839,38 @@ impl App {
                             .and_then(|s| s.messages.last())
                             .is_some_and(|m| !m.tool_calls.is_empty());
                         if has_calls {
-                            self.next_tool(0)
-                        } else {
-                            self.finish_turn();
-                            Task::none()
+                            return self.next_tool(0);
                         }
+                        // Some models (nemotron) sometimes end their reply
+                        // to a tool result without a word. Ask once more,
+                        // then say so instead of stopping silently.
+                        let (empty, after_tool) = self.session(id).map_or((false, false), |s| {
+                            let n = s.messages.len();
+                            let empty = s.messages.last().is_some_and(|m| {
+                                m.role == Role::Assistant && m.content.trim().is_empty() && m.attachments.is_empty()
+                            });
+                            (empty, n >= 2 && s.messages[n - 2].role == Role::Tool)
+                        });
+                        if empty && after_tool {
+                            let retried = self.turn.as_ref().is_some_and(|t| t.retried);
+                            if !retried {
+                                if let Some(session) = self.session_mut(id) {
+                                    session.messages.pop();
+                                }
+                                if let Some(rendered) = self.rendered.get_mut(&id) {
+                                    rendered.pop();
+                                }
+                                if let Some(turn) = self.turn.as_mut() {
+                                    turn.retried = true;
+                                }
+                                return self.start_round(id);
+                            }
+                            self.error = Some(
+                                "The model stopped without replying to the tool result. Send a message (like \"continue\") to go on.".into(),
+                            );
+                        }
+                        self.finish_turn();
+                        Task::none()
                     }
                     ChatEvent::Error(e) => {
                         self.error = Some(e);

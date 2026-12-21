@@ -118,7 +118,7 @@ pub fn tool_reminder(definitions: &serde_json::Value) -> String {
         return String::new();
     }
     format!(
-        "\n\n(Note from the chat app: in this chat you can call these tools: {}. Use them when they help answer.)",
+        "\n\n(Note from the chat app: in this chat you can call these tools: {}. Use them when they help answer. Answer this message itself first; don't just carry on with earlier work unless it asks you to.)",
         names.join(", ")
     )
 }
