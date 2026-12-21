@@ -114,6 +114,15 @@ python3 tools/mock_server.py 18434
 # then set the address to 127.0.0.1:18434 in Settings
 ```
 
+## Sampling defaults
+
+Every `/api/chat` request sends `num_ctx: 131072` (the server's default is
+32,768) and, for models whose vendor publishes recommended sampling values,
+those values: Gemma 4 (temperature 1.0, top_p 0.95, top_k 64), Nemotron
+(temperature 1.0, top_p 0.95) and Qwen4 (temperature 1.0, top_p 0.95,
+top_k 20, min_p 0, presence_penalty 0). Other models get the server's
+defaults. The values live in `src/sampling.rs`.
+
 ## Checking against a real server
 
 `examples/live_check.rs` runs the model list, a streamed chat, the tool loop
@@ -128,6 +137,7 @@ cargo run --example live_check -- localhost:11434 qwen3-coder:30b x/z-image-turb
 ## Layout
 
 - `src/api.rs`: Ollama-compatible client (model list, streamed chat).
+- `src/sampling.rs`: per-model sampling options and context size.
 - `src/store.rs`: settings and chat persistence.
 - `src/attach.rs`: loading attachments.
 - `src/tools.rs`: the model's tools and the folder and elevation checks.

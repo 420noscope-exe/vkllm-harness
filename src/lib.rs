@@ -5,6 +5,7 @@
 
 pub mod api;
 pub mod attach;
+pub mod sampling;
 pub mod store;
 pub mod tools;
 pub mod search;
