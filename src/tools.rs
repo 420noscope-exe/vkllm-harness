@@ -46,7 +46,45 @@ pub struct ToolCall {
 #[serde(from = "RawFunctionCall")]
 pub struct FunctionCall {
     pub name: String,
+    /// Always sent as a JSON object: chat templates (gemma4's among them)
+    /// refuse a string here with a 400.
+    #[serde(serialize_with = "serialize_arguments")]
     pub arguments: Value,
+}
+
+fn serialize_arguments<S: serde::Serializer>(arguments: &Value, serializer: S) -> Result<S::Ok, S::Error> {
+    if arguments.is_object() {
+        arguments.serialize(serializer)
+    } else {
+        as_object(arguments.clone()).serialize(serializer)
+    }
+}
+
+/// Key that holds arguments the harness couldn't read, so they still go
+/// back to the server as an object.
+const UNREADABLE_KEY: &str = "unreadable_arguments";
+
+/// Wraps anything that isn't a JSON object so it can be sent as one.
+fn as_object(value: Value) -> Value {
+    match value {
+        Value::Object(_) => value,
+        Value::Null => json!({}),
+        Value::String(text) => json!({ UNREADABLE_KEY: text }),
+        other => json!({ UNREADABLE_KEY: other }),
+    }
+}
+
+/// The error for a call whose arguments couldn't be read, if this is one.
+pub fn unreadable_error(call: &ToolCall) -> Option<String> {
+    let args = call.function.arguments.as_object()?;
+    if !args.contains_key(UNREADABLE_KEY) {
+        return None;
+    }
+    Some(format!(
+        "Error: The arguments of this {} call couldn't be read; they look cut off or malformed. \
+         Call it again with complete arguments as a JSON object.",
+        call.function.name
+    ))
 }
 
 /// A function call exactly as the server sent it, before [`normalize_arguments`].
@@ -81,6 +119,12 @@ fn normalize_arguments(name: &str, arguments: Value) -> Value {
         match &arguments {
             Value::String(text) => match serde_json::from_str::<Value>(text.trim()) {
                 Ok(parsed) => arguments = parsed,
+                // Gemma's own syntax, `{key:<|"|>value<|"|>}`, passed on
+                // by a server that couldn't read it.
+                Err(_) if text.contains(GEMMA_QUOTE) => match gemma_arguments(text) {
+                    Some(parsed) => arguments = parsed,
+                    None => break,
+                },
                 Err(_) if name == "run_command" => arguments = json!({ "program": text }),
                 Err(_) => break,
             },
@@ -100,7 +144,10 @@ fn normalize_arguments(name: &str, arguments: Value) -> Value {
             }
         }
     }
-    let Value::Object(mut obj) = arguments else { return arguments };
+    let Value::Object(mut obj) = as_object(arguments) else { unreachable!() };
+    if obj.contains_key(UNREADABLE_KEY) {
+        return Value::Object(obj);
+    }
     let mut rename = |to: &str, from: &[&str]| {
         if obj.get(to).map_or(true, |v| v.is_null() || v.as_str() == Some("")) {
             for alias in from {
@@ -429,6 +476,20 @@ fn gemma_object(body: &str) -> Option<(Value, usize)> {
     None
 }
 
+/// Reads arguments written in Gemma's syntax, with or without a leading
+/// `call:name` and braces.
+fn gemma_arguments(text: &str) -> Option<Value> {
+    let text = text.trim();
+    let text = match text.strip_prefix("call:") {
+        Some(rest) => &rest[rest.find('{')?..],
+        None => text,
+    };
+    if text.starts_with('{') {
+        return gemma_object(text).map(|(value, _)| value);
+    }
+    gemma_object(&format!("{{{text}}}")).map(|(value, _)| value)
+}
+
 fn parse_block(block: &str) -> Option<ToolCall> {
     if block.starts_with('{') {
         let value: Value = serde_json::from_str(block).ok()?;
@@ -644,6 +705,9 @@ pub fn system_prompt(folders: &[PathBuf], web: bool, search: bool) -> String {
 /// Runs the model's `fetch_url` call: public pages only, cut to
 /// [`FETCH_MAX_CHARS`].
 pub async fn fetch_url(call: &ToolCall) -> String {
+    if let Some(error) = unreadable_error(call) {
+        return error;
+    }
     let Some(url) = call.function.arguments.get("url").and_then(Value::as_str) else {
         return "Error: Missing \"url\".".into();
     };
@@ -656,6 +720,9 @@ pub async fn fetch_url(call: &ToolCall) -> String {
 /// Runs the model's `web_search` or `read_search_result` call against the
 /// search server in the harness settings.
 pub async fn search(call: &ToolCall, client: &crate::search::Client) -> String {
+    if let Some(error) = unreadable_error(call) {
+        return error;
+    }
     let args = &call.function.arguments;
     let result = match call.function.name.as_str() {
         "web_search" => match args.get("query").and_then(Value::as_str).map(str::trim).filter(|q| !q.is_empty()) {
@@ -773,6 +840,9 @@ pub fn execute_with(call: &ToolCall, sandbox: &Sandbox, cancel: &Cancel) -> Stri
 }
 
 fn execute_limited(call: &ToolCall, sandbox: &Sandbox, limits: &Limits) -> String {
+    if let Some(error) = unreadable_error(call) {
+        return error;
+    }
     let args = &call.function.arguments;
     let get = |k: &str| args.get(k).and_then(Value::as_str);
     let result = match call.function.name.as_str() {
@@ -1680,6 +1750,32 @@ mod tests {
 
     fn parsed(name: &str, arguments: Value) -> Value {
         serde_json::from_value::<ToolCall>(json!({"function": {"name": name, "arguments": arguments}})).unwrap().function.arguments
+    }
+
+    #[test]
+    fn string_arguments_always_go_out_as_objects() {
+        // gemma4 via a server that passed its own syntax on as a string.
+        let a = parsed("write_file", json!("{content:<|\"|>fn main() {}\n<|\"|>,path:<|\"|>src/main.rs<|\"|>}"));
+        assert_eq!(a, json!({"content": "fn main() {}\n", "path": "src/main.rs"}));
+
+        // Cut off mid-string: can't be read, but still an object on the wire.
+        let cut = serde_json::from_value::<ToolCall>(
+            json!({"function": {"name": "write_file", "arguments": "{content:<|\"|>use ash::{vk, Entry};\nlet"}}),
+        )
+        .unwrap();
+        let sent = serde_json::to_value(&cut).unwrap();
+        assert!(sent["function"]["arguments"].is_object());
+        assert!(unreadable_error(&cut).unwrap().contains("cut off"));
+        assert!(execute_with(&cut, &Sandbox::new(&[]), &Cancel::new()).contains("cut off"));
+
+        // Plain JSON strings and odd values.
+        assert_eq!(parsed("read_file", json!("{\"path\": \"a.txt\"}")), json!({"path": "a.txt"}));
+        assert!(parsed("read_file", json!("not json")).is_object());
+        assert!(parsed("read_file", json!([1, 2])).is_object());
+
+        // A call built in code with string arguments is still sent as an object.
+        let raw = call("read_file", json!("oops"));
+        assert!(serde_json::to_value(&raw).unwrap()["function"]["arguments"].is_object());
     }
 
     #[test]
