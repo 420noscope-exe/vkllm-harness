@@ -2,6 +2,7 @@
 // Copyright (C) 2026 Pasquale Nicola Popolizio
 //! Application state, update logic and views.
 
+use crate::composer::composer;
 use vkllm_harness::api::{Attachment, ChatEvent, ChatMessage, Client, ImageOptions, ModelInfo, ModelKind, Role};
 use vkllm_harness::attach;
 use vkllm_harness::context::{self, Compaction};
@@ -21,8 +22,6 @@ use uuid::Uuid;
 const SIDEBAR_WIDTH: f32 = 250.0;
 const CHAT_SETTINGS_WIDTH: f32 = 280.0;
 const CONTENT_MAX_WIDTH: f32 = 860.0;
-/// How tall a message box grows before its text scrolls, about eight lines.
-const COMPOSER_MAX_HEIGHT: f32 = 190.0;
 
 /// What the main view is showing.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -2138,50 +2137,6 @@ fn search_client(settings: &Settings) -> search::Client {
         .with_local_domains(settings.local_domains.clone())
 }
 
-/// A message box that grows with its text: Enter sends, Shift+Enter starts a
-/// new line. `submit` is `None` while there is nothing to send.
-fn composer<'a>(
-    placeholder: &'a str,
-    content: &'a text_editor::Content,
-    on_action: fn(text_editor::Action) -> Message,
-    submit: Option<Message>,
-) -> Element<'a, Message> {
-    let editor = text_editor(content)
-        .placeholder(placeholder)
-        .on_action(on_action)
-        .key_binding(move |press| composer_binding(press, content.selection().is_some(), submit.clone()))
-        .wrapping(text::Wrapping::WordOrGlyph)
-        .padding(12)
-        .max_height(COMPOSER_MAX_HEIGHT);
-    container(editor).width(Fill).into()
-}
-
-/// What a key press does in a message box.
-fn composer_binding(
-    press: text_editor::KeyPress,
-    has_selection: bool,
-    submit: Option<Message>,
-) -> Option<text_editor::Binding<Message>> {
-    use iced::keyboard::{key::Named, Key};
-    use text_editor::{Binding, Motion};
-
-    if !matches!(press.status, text_editor::Status::Focused { .. }) {
-        return None;
-    }
-    match press.key {
-        Key::Named(Named::Enter) if press.modifiers.shift() => Some(Binding::Enter),
-        Key::Named(Named::Enter) => submit.map(Binding::Custom),
-        // The editor has no word delete of its own, unlike a text input.
-        Key::Named(Named::Backspace) if press.modifiers.jump() && !has_selection => {
-            Some(Binding::Sequence(vec![Binding::Select(Motion::WordLeft), Binding::Backspace]))
-        }
-        Key::Named(Named::Delete) if press.modifiers.jump() && !has_selection => {
-            Some(Binding::Sequence(vec![Binding::Select(Motion::WordRight), Binding::Delete]))
-        }
-        _ => Binding::from_key_press(press),
-    }
-}
-
 /// One tool call in the chat, with Allow/Deny buttons when it is waiting.
 fn tool_call_card(call: &ToolCall, waiting: bool, running: bool) -> Element<'_, Message> {
     let mut card = column![text(call.summary()).font(iced::Font::MONOSPACE).size(13)].spacing(8);
@@ -2224,63 +2179,5 @@ fn greeting() -> &'static str {
         5..=11 => "Good morning",
         12..=17 => "Good afternoon",
         _ => "Good evening",
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use iced::keyboard::{key, Key, Modifiers};
-    use text_editor::{Action, Binding, Edit, KeyPress, Status};
-
-    fn press(named: key::Named, code: key::Code, modifiers: Modifiers) -> KeyPress {
-        KeyPress {
-            key: Key::Named(named),
-            modified_key: Key::Named(named),
-            physical_key: key::Physical::Code(code),
-            modifiers,
-            text: None,
-            status: Status::Focused { is_hovered: false },
-        }
-    }
-
-    fn enter(modifiers: Modifiers) -> KeyPress {
-        press(key::Named::Enter, key::Code::Enter, modifiers)
-    }
-
-    #[test]
-    fn shift_enter_adds_a_line_and_enter_sends() {
-        let send = || Some(Message::SendChat);
-        assert!(matches!(composer_binding(enter(Modifiers::SHIFT), false, send()), Some(Binding::Enter)));
-        assert!(matches!(composer_binding(enter(Modifiers::SHIFT), false, None), Some(Binding::Enter)));
-        assert!(matches!(
-            composer_binding(enter(Modifiers::empty()), false, send()),
-            Some(Binding::Custom(Message::SendChat))
-        ));
-        // Nothing to send: Enter must not fall back to adding a line.
-        assert!(composer_binding(enter(Modifiers::empty()), false, None).is_none());
-    }
-
-    #[test]
-    fn unfocused_box_ignores_enter() {
-        let mut key = enter(Modifiers::empty());
-        key.status = Status::Active;
-        assert!(composer_binding(key, false, Some(Message::SendChat)).is_none());
-    }
-
-    #[test]
-    fn word_delete_spares_an_existing_selection() {
-        let key = || press(key::Named::Backspace, key::Code::Backspace, Modifiers::CTRL | Modifiers::ALT);
-        assert!(matches!(composer_binding(key(), false, None), Some(Binding::Sequence(_))));
-        assert!(matches!(composer_binding(key(), true, None), Some(Binding::Backspace)));
-    }
-
-    #[test]
-    fn typed_lines_are_kept_in_the_prompt() {
-        let mut content = text_editor::Content::<iced::Renderer>::with_text("one");
-        content.perform(Action::Move(text_editor::Motion::DocumentEnd));
-        content.perform(Action::Edit(Edit::Enter));
-        content.perform(Action::Edit(Edit::Insert('2')));
-        assert_eq!(content.text().trim(), "one\n2");
     }
 }

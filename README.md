@@ -13,7 +13,7 @@ Runs on Linux, macOS and Windows.
   `/api/tags`; image and embedding models are left out), prompt
   box and Send button. Sending starts a chat.
 - **Message boxes**: Enter sends, Shift+Enter starts a new line. The box grows
-  to about eight lines, then scrolls. Pasted text keeps its line breaks.
+  to about eight lines, then scrolls with a scrollbar. Pasted text keeps its line breaks.
 - **Chat view**: replies stream in from `/api/chat` and render as markdown
   (headings, lists, code blocks, tables, links). Stop ends a reply early.
 - **Attachments**: "+ > Attach files…", dragging files onto the window, or
