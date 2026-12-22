@@ -2,7 +2,6 @@
 // Copyright (C) 2026 Pasquale Nicola Popolizio
 //! Application state, update logic and views.
 
-use crate::composer::composer;
 use vkllm_harness::api::{Attachment, ChatEvent, ChatMessage, Client, ImageOptions, ModelInfo, ModelKind, Role};
 use vkllm_harness::attach;
 use vkllm_harness::context::{self, Compaction};
@@ -11,13 +10,16 @@ use vkllm_harness::{search, web};
 use vkllm_harness::store::{Session, Settings, Store, DEFAULT_TOOL_ROUND_LIMIT};
 use iced::widget::{
     button, checkbox, column, container, image, markdown, pick_list, progress_bar, row, rule, scrollable, space, text,
-    text_editor, text_input, tooltip,
+    text_input, tooltip,
 };
 use iced::{event, task, window, Alignment, Element, Event, Fill, Length, Subscription, Task, Theme};
 use iced_aw::menu::{Item, Menu, MenuBar};
 use std::collections::HashMap;
 use std::path::PathBuf;
 use uuid::Uuid;
+
+use crate::composer::composer;
+use iced::widget::text_editor;
 
 const SIDEBAR_WIDTH: f32 = 250.0;
 const CHAT_SETTINGS_WIDTH: f32 = 280.0;
