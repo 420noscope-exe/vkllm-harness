@@ -22,6 +22,9 @@ use uuid::Uuid;
 use crate::composer::composer;
 use iced::widget::text_editor;
 
+#[cfg(test)]
+mod settings_tests;
+
 const SIDEBAR_WIDTH: f32 = 250.0;
 const CHAT_SETTINGS_WIDTH: f32 = 280.0;
 const CONTENT_MAX_WIDTH: f32 = 860.0;
@@ -189,12 +192,13 @@ pub enum Message {
     LimitRoundsToggled(bool),
     RoundLimitChanged(String),
     LicenseToggled,
-    SearchChecked(Result<String, String>),
+    SearchChecked(String, Result<String, String>),
     SearchAccessToggled(bool),
     SettingsSaved,
     SettingsCancelled,
     RefreshModels,
-    ModelsLoaded(Result<Vec<ModelInfo>, String>),
+    /// The models at the given server address.
+    ModelsLoaded(String, Result<Vec<ModelInfo>, String>),
     ModelSelected(String),
     NewPromptAction(text_editor::Action),
     StartSession,
@@ -247,7 +251,10 @@ pub enum Message {
 
 impl App {
     pub fn boot() -> (Self, Task<Message>) {
-        let store = Store::open();
+        Self::with_store(Store::open())
+    }
+
+    fn with_store(store: Store) -> (Self, Task<Message>) {
         let settings = store.load_settings();
         let sessions = store.load_sessions();
         let client = Client::new(&settings.server_address);
@@ -311,13 +318,17 @@ impl App {
 
     fn check_search(&mut self) -> Task<Message> {
         self.search_status = None;
-        let client = search::Client::new(&self.search_draft);
-        Task::perform(async move { client.health().await }, Message::SearchChecked)
+        let address = self.settings.search_address.clone();
+        let client = search::Client::new(&address);
+        Task::perform(async move { client.health().await }, move |result| Message::SearchChecked(address.clone(), result))
     }
 
     fn load_models(&self) -> Task<Message> {
         let client = self.client.clone();
-        Task::perform(async move { client.list_models().await }, Message::ModelsLoaded)
+        let address = self.settings.server_address.clone();
+        Task::perform(async move { client.list_models().await }, move |result| {
+            Message::ModelsLoaded(address.clone(), result)
+        })
     }
 
     fn session(&self, id: Uuid) -> Option<&Session> {
@@ -760,8 +771,11 @@ impl App {
                 self.round_limit_draft = limit.chars().filter(char::is_ascii_digit).take(6).collect();
                 Task::none()
             }
-            Message::SearchChecked(result) => {
-                self.search_status = Some(result);
+            Message::SearchChecked(address, result) => {
+                // A late answer from an address that was since replaced.
+                if address == self.settings.search_address {
+                    self.search_status = Some(result);
+                }
                 Task::none()
             }
             Message::SearchAccessToggled(on) => {
@@ -781,6 +795,7 @@ impl App {
                 Task::none()
             }
             Message::SettingsSaved => {
+                self.error = None;
                 let address = self.address_draft.trim();
                 if address.is_empty() {
                     self.error = Some("Enter a server address, like 127.0.0.1:11434.".into());
@@ -814,8 +829,8 @@ impl App {
                 }
                 self.client = Client::new(&self.settings.server_address);
                 self.models = Models::Loading;
-                self.screen = Screen::NewSession;
-                self.load_models()
+                // Settings stays open, so both status lines show how it went.
+                Task::batch([self.load_models(), self.check_search()])
             }
             Message::SettingsCancelled => {
                 self.screen = Screen::NewSession;
@@ -825,7 +840,11 @@ impl App {
                 self.models = Models::Loading;
                 self.load_models()
             }
-            Message::ModelsLoaded(result) => {
+            Message::ModelsLoaded(address, result) => {
+                // A late answer from an address that was since replaced.
+                if address != self.settings.server_address {
+                    return Task::none();
+                }
                 match result {
                     Ok(models) => {
                         let keep = self
