@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // Copyright (C) 2026 Pasquale Nicola Popolizio
 //! The parts of the vkllm harness that don't depend on the UI: the server
-//! client, saved chats, attachments, the model's tools and web fetching.
+//! client, saved sessions, attachments, the model's tools and web fetching.
 
 pub mod api;
 pub mod attach;

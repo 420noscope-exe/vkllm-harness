@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // Copyright (C) 2026 Pasquale Nicola Popolizio
 //! The Projects tab: running an orchestrator and its agents, and the views
-//! around them. The chats themselves work like one-on-one chats (see
+//! around them. The sessions themselves work like Agent Sessions (see
 //! `app.rs`); this adds how they start, message and report to each other.
 
 use super::*;
@@ -15,7 +15,7 @@ const MAX_FAILED_AGENTS: u32 = 3;
 const PANE_WIDTH: f32 = 390.0;
 /// Most characters of an agent's reply that are sent to the orchestrator.
 const REPORT_MAX_CHARS: usize = 16_000;
-/// Most characters of an agent's chat that `check_agents` shows.
+/// Most characters of an agent's session that `check_agents` shows.
 const CHECK_MAX_CHARS: usize = 8_000;
 /// Ends what `check_agents` returns while agents work: some models would
 /// otherwise keep checking until the agents are done.
@@ -40,7 +40,7 @@ pub enum Pane {
     Settings,
 }
 
-/// How a chat's turn ended.
+/// How a session's turn ended.
 pub enum Ended {
     Replied,
     Failed(String),
@@ -49,7 +49,7 @@ pub enum Ended {
     Stuck(String),
     StoppedByUser,
     StoppedByOrchestrator,
-    /// The user compacted the chat; there was no reply.
+    /// The user compacted the session; there was no reply.
     Compacted,
     AppClosed,
 }
@@ -113,21 +113,21 @@ pub enum Event {
 }
 
 impl State {
-    /// Loads the saved projects and adds their chats to `sessions`.
+    /// Loads the saved projects and adds their sessions to `sessions`.
     pub fn load(store: &Store, sessions: &mut Vec<Session>) -> Self {
         let mut list = Vec::new();
-        for (project, chats) in store.load_projects() {
-            // Without its orchestrator's chat, a project can't be opened.
-            if !chats.iter().any(|s| s.id == project.orchestrator) {
-                let mut chat = Session::new(project.orchestrator_model.clone(), &project.name);
-                chat.id = project.orchestrator;
-                chat.project = Some(Link { project: project.id, role: ProjectRole::Orchestrator });
-                project.apply_to(&mut chat);
-                sessions.push(chat);
+        for (project, saved) in store.load_projects() {
+            // Without its orchestrator's session, a project can't be opened.
+            if !saved.iter().any(|s| s.id == project.orchestrator) {
+                let mut orchestrator = Session::new(project.orchestrator_model.clone(), &project.name);
+                orchestrator.id = project.orchestrator;
+                orchestrator.project = Some(Link { project: project.id, role: ProjectRole::Orchestrator });
+                project.apply_to(&mut orchestrator);
+                sessions.push(orchestrator);
             }
-            sessions.extend(chats.into_iter().map(|mut chat| {
-                project.apply_to(&mut chat);
-                chat
+            sessions.extend(saved.into_iter().map(|mut session| {
+                project.apply_to(&mut session);
+                session
             }));
             list.push(project);
         }
@@ -176,8 +176,8 @@ impl App {
         self.projects.list.iter_mut().find(|p| p.id == id)
     }
 
-    fn link(&self, chat: Uuid) -> Option<Link> {
-        self.session(chat)?.project
+    fn link(&self, session_id: Uuid) -> Option<Link> {
+        self.session(session_id)?.project
     }
 
     /// The project's agents, oldest first.
@@ -188,8 +188,8 @@ impl App {
         agents
     }
 
-    /// The orchestrator's and the agents' chats.
-    fn project_chats(&self, project: Uuid) -> Vec<Uuid> {
+    /// The orchestrator's and the agents' sessions.
+    fn project_sessions(&self, project: Uuid) -> Vec<Uuid> {
         self.sessions.iter().filter(|s| s.project.is_some_and(|l| l.project == project)).map(|s| s.id).collect()
     }
 
@@ -197,10 +197,10 @@ impl App {
         self.agents(project).iter().filter(|s| self.is_streaming(s.id)).count()
     }
 
-    /// Whether the user can write to the chat now. Project chats take
+    /// Whether the user can write to the session now. Project sessions take
     /// messages while they work.
-    pub(super) fn can_message(&self, chat: Uuid) -> bool {
-        !self.is_streaming(chat) || self.link(chat).is_some()
+    pub(super) fn can_message(&self, session_id: Uuid) -> bool {
+        !self.is_streaming(session_id) || self.link(session_id).is_some()
     }
 
     /// The screen the current tab starts on.
@@ -219,15 +219,15 @@ impl App {
         }
     }
 
-    /// Changes a chat's folders or permissions. A project's chats share
-    /// them, so there the change goes to the project and all of its chats.
-    pub(super) fn edit_access(&mut self, chat: Uuid, change: impl FnOnce(&mut Session)) {
-        let Some(session) = self.sessions.iter_mut().find(|s| s.id == chat) else {
+    /// Changes a session's folders or permissions. A project's sessions share
+    /// them, so there the change goes to the project and all of its sessions.
+    pub(super) fn edit_access(&mut self, session_id: Uuid, change: impl FnOnce(&mut Session)) {
+        let Some(session) = self.sessions.iter_mut().find(|s| s.id == session_id) else {
             return;
         };
         change(session);
         let Some(link) = session.project else {
-            self.save(chat);
+            self.save(session_id);
             return;
         };
         if let Some(project) = self.projects.list.iter_mut().find(|p| p.id == link.project) {
@@ -237,25 +237,25 @@ impl App {
     }
 
     /// Saves a project and passes its models, folders and permissions on to
-    /// its chats. The chats' files aren't rewritten: they get these from the
+    /// its sessions. The sessions' files aren't rewritten: they get these from the
     /// project again when they are loaded.
     fn share_settings(&mut self, id: Uuid) {
         if let Some(project) = self.projects.list.iter().find(|p| p.id == id) {
-            for chat in self.sessions.iter_mut().filter(|s| s.project.is_some_and(|l| l.project == id)) {
-                project.apply_to(chat);
+            for session in self.sessions.iter_mut().filter(|s| s.project.is_some_and(|l| l.project == id)) {
+                project.apply_to(session);
             }
         }
         self.save_project(id);
     }
 
-    /// Runs every tool of the project's chats that waits for approval, after
+    /// Runs every tool of the project's sessions that waits for approval, after
     /// the user said not to ask any more.
-    pub(super) fn run_waiting_tools(&mut self, chat: Uuid) -> Task<Message> {
-        let Some(link) = self.link(chat) else {
+    pub(super) fn run_waiting_tools(&mut self, session_id: Uuid) -> Task<Message> {
+        let Some(link) = self.link(session_id) else {
             return Task::none();
         };
         let tasks: Vec<_> = self
-            .project_chats(link.project)
+            .project_sessions(link.project)
             .into_iter()
             .filter_map(|id| self.awaiting_approval(id).map(|(_, index)| (id, index)))
             .collect::<Vec<_>>()
@@ -265,7 +265,7 @@ impl App {
         Task::batch(tasks)
     }
 
-    /// Adds the project's part to a chat's system prompt and tools.
+    /// Adds the project's part to a session's system prompt and tools.
     pub(super) fn with_project_tools(
         &self,
         session: &Session,
@@ -284,29 +284,29 @@ impl App {
         Some((prompt, serde_json::Value::Array(definitions)))
     }
 
-    /// Keeps a message until the chat's model can read it.
-    pub(super) fn queue_message(&mut self, chat: Uuid, message: ChatMessage) {
-        if let Some(session) = self.session_mut(chat) {
+    /// Keeps a message until the session's model can read it.
+    pub(super) fn queue_message(&mut self, session_id: Uuid, message: SessionMessage) {
+        if let Some(session) = self.session_mut(session_id) {
             session.inbox.push(message);
         }
-        self.save(chat);
+        self.save(session_id);
     }
 
-    /// Moves waiting messages into the chat.
-    pub(super) fn take_inbox(&mut self, chat: Uuid) {
-        let messages = self.session_mut(chat).map(|s| std::mem::take(&mut s.inbox)).unwrap_or_default();
+    /// Moves waiting messages into the session.
+    pub(super) fn take_inbox(&mut self, session_id: Uuid) {
+        let messages = self.session_mut(session_id).map(|s| std::mem::take(&mut s.inbox)).unwrap_or_default();
         if !messages.is_empty() {
-            self.ensure_rendered(chat);
+            self.ensure_rendered(session_id);
         }
         for message in messages {
-            self.push_message(chat, message);
+            self.push_message(session_id, message);
         }
     }
 
-    /// The user wrote to a project's chat, so its orchestrator may start on
+    /// The user wrote to a project's session, so its orchestrator may start on
     /// agents' reports again.
-    pub(super) fn resume_project(&mut self, chat: Uuid) {
-        if let Some(link) = self.link(chat) {
+    pub(super) fn resume_project(&mut self, session_id: Uuid) {
+        if let Some(link) = self.link(session_id) {
             self.projects.unattended.remove(&link.project);
             self.projects.failures.remove(&link.project);
             if link.role == ProjectRole::Orchestrator {
@@ -318,8 +318,8 @@ impl App {
     /// Whether an orchestrator checked on working agents twice in a row and
     /// did nothing else. Some models go on like that until the agents are
     /// done, which slows the agents down; their reports start it again.
-    pub(super) fn only_waits_for_agents(&self, chat: Uuid) -> bool {
-        let Some(session) = self.session(chat) else {
+    pub(super) fn only_waits_for_agents(&self, session_id: Uuid) -> bool {
+        let Some(session) = self.session(session_id) else {
             return false;
         };
         let working = session.project.map_or(0, |l| self.working_agents(l.project));
@@ -338,11 +338,11 @@ impl App {
     /// Has the orchestrator read its waiting messages, unless it is busy (it
     /// reads them before its next step) or on hold.
     fn wake_orchestrator(&mut self, project: Uuid) -> Task<Message> {
-        let Some(chat) = self.project(project).map(|p| p.orchestrator) else {
+        let Some(session_id) = self.project(project).map(|p| p.orchestrator) else {
             return Task::none();
         };
-        let waiting = self.session(chat).is_some_and(|s| !s.inbox.is_empty());
-        if !waiting || self.is_streaming(chat) || self.projects.held.contains(&project) {
+        let waiting = self.session(session_id).is_some_and(|s| !s.inbox.is_empty());
+        if !waiting || self.is_streaming(session_id) || self.projects.held.contains(&project) {
             return Task::none();
         }
         let times = self.projects.unattended.entry(project).or_insert(0);
@@ -357,25 +357,25 @@ impl App {
             return Task::none();
         }
         *times += 1;
-        self.start_turn(chat)
+        self.start_turn(session_id)
     }
 
-    /// Ends a chat's turn. An agent's result goes to its orchestrator, and
+    /// Ends a session's turn. An agent's result goes to its orchestrator, and
     /// messages that came in meanwhile start the next turn.
-    pub(super) fn end_turn(&mut self, chat: Uuid, ended: Ended) -> Task<Message> {
-        if !self.is_streaming(chat) {
+    pub(super) fn end_turn(&mut self, session_id: Uuid, ended: Ended) -> Task<Message> {
+        if !self.is_streaming(session_id) {
             return Task::none();
         }
-        self.finish_turn(chat);
+        self.finish_turn(session_id);
         let limit_error = |limit: u32| {
             format!("Stopped after {limit} tool rounds. Send a message to continue, or raise the limit in Settings.")
         };
-        let Some(link) = self.link(chat) else {
+        let Some(link) = self.link(session_id) else {
             match ended {
                 Ended::Failed(e) => self.error = Some(e),
                 Ended::RoundLimit(limit) => self.error = Some(limit_error(limit)),
                 Ended::Stuck(e) => {
-                    self.error = Some(format!("{e} Send a message to go on, or pick a larger model in the chat settings."));
+                    self.error = Some(format!("{e} Send a message to go on, or pick a larger model in the session settings."));
                 }
                 _ => {}
             }
@@ -398,7 +398,7 @@ impl App {
             return Task::none();
         }
 
-        let more = self.session(chat).is_some_and(|s| !s.inbox.is_empty());
+        let more = self.session(session_id).is_some_and(|s| !s.inbox.is_empty());
         match ended {
             Ended::Replied => {
                 self.projects.failures.remove(&link.project);
@@ -413,12 +413,12 @@ impl App {
             Ended::StoppedByOrchestrator | Ended::Compacted => (None, false),
             Ended::Replied => (Some(String::new()), !more),
             Ended::Failed(e) => {
-                let name = self.session(chat).map(|s| s.title.clone()).unwrap_or_default();
+                let name = self.session(session_id).map(|s| s.title.clone()).unwrap_or_default();
                 self.error = Some(format!("Agent \"{name}\" stopped: {e}"));
                 (Some(format!("(The app: this agent stopped because of an error: {e})\n\n")), true)
             }
             Ended::Stuck(e) => {
-                let name = self.session(chat).map(|s| s.title.clone()).unwrap_or_default();
+                let name = self.session(session_id).map(|s| s.title.clone()).unwrap_or_default();
                 self.error = Some(format!("Agent \"{name}\" {e}"));
                 (Some(format!("(The app: this agent {e})\n\n")), true)
             }
@@ -436,7 +436,7 @@ impl App {
         };
         let continues = more && matches!(report.as_deref(), Some(""));
         if let Some(note) = report {
-            self.report(link.project, chat, &note);
+            self.report(link.project, session_id, &note);
         }
         let failures = self.projects.failures.get(&link.project).copied().unwrap_or(0);
         if wake && failures >= MAX_FAILED_AGENTS && self.projects.held.insert(link.project) {
@@ -446,7 +446,7 @@ impl App {
                  to let it try again, or pick another agents model in the project settings.{last}"
             ));
         }
-        let agent = if continues { self.start_turn(chat) } else { Task::none() };
+        let agent = if continues { self.start_turn(session_id) } else { Task::none() };
         let orchestrator = if wake { self.wake_orchestrator(link.project) } else { Task::none() };
         Task::batch([agent, orchestrator])
     }
@@ -457,7 +457,7 @@ impl App {
         let Some(session) = self.session(agent) else {
             return;
         };
-        let message = ChatMessage::from_session(format!("agent \"{}\"", session.title), report_text(session, note));
+        let message = SessionMessage::from_session(format!("agent \"{}\"", session.title), report_text(session, note));
         if let Some(orchestrator) = self.project(project).map(|p| p.orchestrator) {
             self.queue_message(orchestrator, message);
         }
@@ -465,8 +465,8 @@ impl App {
 
     /// Ends every turn before the app closes.
     pub(super) fn stop_all_turns(&mut self) {
-        for chat in self.turns.keys().copied().collect::<Vec<_>>() {
-            let _ = self.end_turn(chat, Ended::AppClosed);
+        for session_id in self.turns.keys().copied().collect::<Vec<_>>() {
+            let _ = self.end_turn(session_id, Ended::AppClosed);
         }
     }
 
@@ -484,7 +484,7 @@ impl App {
         };
         let (text, needs_user) = match turn.phase {
             Phase::Streaming(_) => ("Working".into(), false),
-            Phase::Compacting { .. } => ("Working (summarizing its chat)".into(), false),
+            Phase::Compacting { .. } => ("Working (summarizing its session)".into(), false),
             Phase::Running(index, _, _) => (format!("Working ({})", call(index)), false),
             Phase::Approval(index) => (format!("Needs your approval ({})", call(index)), true),
         };
@@ -493,13 +493,13 @@ impl App {
 
     /// Runs one of the project's own tools. Returns its output and what it
     /// started.
-    pub(super) fn run_project_tool(&mut self, chat: Uuid, call: &ToolCall) -> (String, Task<Message>) {
+    pub(super) fn run_project_tool(&mut self, session_id: Uuid, call: &ToolCall) -> (String, Task<Message>) {
         let error = |e: String| (format!("Error: {e}"), Task::none());
         if let Some(e) = tools::unreadable_error(call) {
             return (e, Task::none());
         }
-        let Some(link) = self.link(chat) else {
-            return error("This chat isn't part of a project.".into());
+        let Some(link) = self.link(session_id) else {
+            return error("This session isn't part of a project.".into());
         };
         let id = link.project;
         let arg = |key: &str| {
@@ -524,7 +524,7 @@ impl App {
                 };
                 let agent_id = agent.id;
                 self.sessions.push(agent);
-                let started = self.send_message(agent_id, ChatMessage::from_session(ORCHESTRATOR, task));
+                let started = self.send_message(agent_id, SessionMessage::from_session(ORCHESTRATOR, task));
                 (format!("Agent \"{name}\" is working. Its reply will be sent to you when it finishes."), started)
             }
             "message_agent" => {
@@ -539,7 +539,7 @@ impl App {
                 if !busy && self.working_agents(id) >= MAX_WORKING_AGENTS {
                     return error(too_many());
                 }
-                let started = self.send_message(agent, ChatMessage::from_session(ORCHESTRATOR, message));
+                let started = self.send_message(agent, SessionMessage::from_session(ORCHESTRATOR, message));
                 let output = if busy {
                     "The agent is still working and will read this before its next step."
                 } else {
@@ -557,10 +557,10 @@ impl App {
                 }
                 name => match self.find_agent(id, name).map(|agent| self.session(agent)) {
                     Ok(Some(s)) => {
-                        let chat = context::recent_transcript(&s.messages, CHECK_MAX_CHARS);
+                        let transcript = context::recent_transcript(&s.messages, CHECK_MAX_CHARS);
                         let state = self.agent_state(s);
                         let note = if state.working { DO_NOT_POLL } else { "" };
-                        (format!("{}: {}\n\nThe latest part of its chat:\n\n{chat}{note}", s.title, state.text), Task::none())
+                        (format!("{}: {}\n\nThe latest part of its session:\n\n{transcript}{note}", s.title, state.text), Task::none())
                     }
                     Ok(None) => error("That agent no longer exists.".into()),
                     Err(e) => error(e),
@@ -656,7 +656,7 @@ impl App {
         let Some(project) = self.project(id) else {
             return Task::none();
         };
-        let (chat, model) = (project.orchestrator, project.orchestrator_model.clone());
+        let (session_id, model) = (project.orchestrator, project.orchestrator_model.clone());
         let (name, goal) = (project.name.clone(), text_editor::Content::with_text(&project.goal));
         self.projects.name_draft = name;
         self.projects.goal_draft = goal;
@@ -665,8 +665,8 @@ impl App {
         self.projects.agent_input = text_editor::Content::new();
         self.load_memory(id);
         self.show_summary = false;
-        self.chat_input = text_editor::Content::new();
-        self.ensure_rendered(chat);
+        self.reply_input = text_editor::Content::new();
+        self.ensure_rendered(session_id);
         self.screen = Screen::Project(id);
         self.load_context_length(&model)
     }
@@ -675,7 +675,7 @@ impl App {
     /// the form, else the one picked for new sessions.
     fn form_model(&self, picked: &Option<String>) -> Option<String> {
         let model = picked.clone().or_else(|| self.selected_model.clone())?;
-        (self.model_kind(&model) == ModelKind::Chat).then_some(model)
+        (self.model_kind(&model) == ModelKind::Text).then_some(model)
     }
 
     pub(super) fn update_project(&mut self, event: Event) -> Task<Message> {
@@ -686,7 +686,7 @@ impl App {
                     let current = if self.screen == Screen::Settings { self.tab_home() } else { self.screen };
                     self.projects.tab = tab;
                     self.screen = std::mem::replace(&mut self.projects.other_screen, current);
-                    self.chat_input = text_editor::Content::new();
+                    self.reply_input = text_editor::Content::new();
                 } else if self.screen == Screen::Settings {
                     self.screen = self.tab_home();
                 }
@@ -702,20 +702,20 @@ impl App {
                 let orchestrator = self.form_model(&self.projects.orchestrator_model);
                 let agent = self.form_model(&self.projects.agent_model);
                 let (Some(orchestrator), Some(agent)) = (orchestrator, agent) else {
-                    self.error = Some("Pick a chat model for the orchestrator and for the agents first.".into());
+                    self.error = Some("Pick a text model for the orchestrator and for the agents first.".into());
                     return Task::none();
                 };
                 if self.projects.name.trim().is_empty() {
                     self.error = Some("Give the project a name first.".into());
                     return Task::none();
                 }
-                let (project, chat) =
+                let (project, session) =
                     Project::new(&self.projects.name, &self.projects.goal.text(), &orchestrator, &agent);
-                let (id, chat_id) = (project.id, chat.id);
+                let (id, session_id) = (project.id, session.id);
                 self.projects.list.insert(0, project);
-                self.sessions.push(chat);
+                self.sessions.push(session);
                 self.save_project(id);
-                self.save(chat_id);
+                self.save(session_id);
                 self.projects.name.clear();
                 self.projects.goal = text_editor::Content::new();
                 return self.open_project(id);
@@ -742,7 +742,7 @@ impl App {
                 }
                 self.projects.agent_input = text_editor::Content::new();
                 self.resume_project(agent);
-                return self.send_message(agent, ChatMessage::user(text, Vec::new()));
+                return self.send_message(agent, SessionMessage::user(text, Vec::new()));
             }
             Event::Continue(project) => {
                 self.projects.held.remove(&project);
@@ -758,8 +758,8 @@ impl App {
                 };
                 self.projects.held.insert(project);
                 let mut tasks = vec![self.end_turn(orchestrator, Ended::StoppedByUser)];
-                for chat in self.project_chats(project) {
-                    tasks.push(self.end_turn(chat, Ended::StoppedByUser));
+                for session_id in self.project_sessions(project) {
+                    tasks.push(self.end_turn(session_id, Ended::StoppedByUser));
                 }
                 return Task::batch(tasks);
             }
@@ -780,8 +780,8 @@ impl App {
                 self.rendered.remove(&agent);
                 self.projects.pane = Pane::Agents;
                 if let Some(orchestrator) = self.project(link.project).map(|p| p.orchestrator) {
-                    let note = format!("The user deleted the agent \"{name}\" and its chat.");
-                    self.queue_message(orchestrator, ChatMessage::from_session("the app", note));
+                    let note = format!("The user deleted the agent \"{name}\" and its session.");
+                    self.queue_message(orchestrator, SessionMessage::from_session("the app", note));
                 }
             }
             Event::Renamed(id, name) => {
@@ -817,17 +817,17 @@ impl App {
             Event::MemoryReloaded(id) => self.load_memory(id),
             Event::DeleteAsked(asked) => self.projects.confirm_delete = asked,
             Event::Delete(id) => {
-                let chats = self.project_chats(id);
-                for chat in &chats {
-                    self.finish_turn(*chat);
+                let sessions = self.project_sessions(id);
+                for session_id in &sessions {
+                    self.finish_turn(*session_id);
                 }
                 self.projects.confirm_delete = false;
                 if let Err(e) = self.store.delete_project(id) {
                     self.error = Some(format!("Could not delete project: {e}"));
                     return Task::none();
                 }
-                self.sessions.retain(|s| !chats.contains(&s.id));
-                self.rendered.retain(|chat, _| !chats.contains(chat));
+                self.sessions.retain(|s| !sessions.contains(&s.id));
+                self.rendered.retain(|session_id, _| !sessions.contains(session_id));
                 self.projects.list.retain(|p| p.id != id);
                 self.projects.held.remove(&id);
                 self.projects.unattended.remove(&id);
@@ -873,10 +873,10 @@ impl App {
         .spacing(4);
         for project in &self.projects.list {
             let selected = self.screen == Screen::Project(project.id);
-            let chats = self.project_chats(project.id);
-            let label = if chats.iter().any(|c| self.awaiting_approval(*c).is_some()) {
+            let sessions = self.project_sessions(project.id);
+            let label = if sessions.iter().any(|c| self.awaiting_approval(*c).is_some()) {
                 format!("{} (needs approval)", project.name)
-            } else if chats.iter().any(|c| self.is_streaming(*c)) {
+            } else if sessions.iter().any(|c| self.is_streaming(*c)) {
                 format!("{} …", project.name)
             } else {
                 project.name.clone()
@@ -893,10 +893,10 @@ impl App {
     }
 
     /// A model choice for a role in a project. Image models can't use tools,
-    /// so only chat models are offered.
+    /// so only text models are offered.
     fn role_model_picker<'a>(&self, current: Option<&str>, on_pick: impl Fn(String) -> Message + 'a) -> Element<'a, Message> {
         let mut models: Vec<String> =
-            self.selectable_models().into_iter().filter(|m| m.kind == ModelKind::Chat).map(|m| m.name).collect();
+            self.selectable_models().into_iter().filter(|m| m.kind == ModelKind::Text).map(|m| m.name).collect();
         let current = current.map(str::to_string);
         if let Some(current) = &current
             && !models.contains(current)
@@ -952,7 +952,7 @@ impl App {
             column![
                 text("Goal"),
                 text_editor(&self.projects.goal)
-                    .placeholder("What are you working towards? Every chat in the project sees this.")
+                    .placeholder("What are you working towards? Every session in the project sees this.")
                     .on_action(|action| Message::Project(Event::GoalAction(action)))
                     .padding(10)
                     .height(140),
@@ -968,12 +968,12 @@ impl App {
 
     pub(super) fn view_project(&self, id: Uuid) -> Element<'_, Message> {
         match self.project(id) {
-            Some(project) => self.view_chat(project.orchestrator),
+            Some(project) => self.view_session(project.orchestrator),
             None => container(text("This project no longer exists.")).center(Fill).into(),
         }
     }
 
-    /// The button in the chat header that shows or hides the project pane.
+    /// The button in the session header that shows or hides the project pane.
     pub(super) fn pane_toggle(&self, project: &Project) -> Element<'_, Message> {
         let label = match (self.projects.show_pane, self.agents(project.id).len()) {
             (true, _) => "Hide agents".to_string(),
@@ -1005,7 +1005,8 @@ impl App {
                                     .on_press(Message::Project(Event::PaneShown(Pane::Agent(agent.id)))),
                             ]
                             .align_y(Alignment::Center),
-                            text(one_line(&call.summary(), 300)).font(iced::Font::MONOSPACE).size(13),
+                            // In full: this is what the user agrees to.
+                            text(call.summary()).font(theme::MONO).size(13),
                             approval_buttons(agent.id, true),
                         ]
                         .spacing(8),
@@ -1030,7 +1031,7 @@ impl App {
                 button(text("Continue").size(13)).on_press(Message::Project(Event::Continue(project.id)))
             });
             notices = notices.push(
-                row![text(label).size(13).style(text::secondary)].push(go_on).spacing(10).align_y(Alignment::Center),
+                row![text(label).size(13)].push(go_on).spacing(10).align_y(Alignment::Center),
             );
         }
         any.then(|| scrollable(notices).height(Length::Shrink).into())
@@ -1086,8 +1087,7 @@ impl App {
                 help = help
                     .push(
                         text("The project has no folders yet. Add one to let the models read, write and run commands there.")
-                            .size(13)
-                            .style(text::secondary),
+                            .size(13),
                     )
                     .push(
                         button(text("Add folder…").size(13))
@@ -1115,7 +1115,7 @@ impl App {
             .on_press(Message::Project(Event::PaneShown(Pane::Agent(agent.id))))
             .into()
         });
-        let working = self.project_chats(project.id).iter().any(|c| self.is_streaming(*c));
+        let working = self.project_sessions(project.id).iter().any(|c| self.is_streaming(*c));
         let stop = working.then(|| {
             button(text("Stop orchestrator and agents").size(13))
                 .style(button::danger)
@@ -1177,7 +1177,7 @@ impl App {
         let edited = self.projects.memory_edited;
         column![
             text("project_memory.md").size(18),
-            text("Notes every chat in this project sees. The models add to it as they work, and you can edit it.")
+            text("Notes every session in this project sees. The models add to it as they work, and you can edit it.")
                 .size(13)
                 .style(text::secondary),
             // Scrolls inside, so that a long file doesn't push the buttons out.
@@ -1204,10 +1204,10 @@ impl App {
     fn view_project_settings(&self, project: &Project) -> Element<'_, Message> {
         let id = project.id;
         let orchestrator = project.orchestrator;
-        let label = |s| text(s).size(13).style(text::secondary);
+        let label = |s| text(s).size(13);
         let delete: Element<'_, Message> = if self.projects.confirm_delete {
             column![
-                text("Delete the project, its memory and all of its chats? Files in your folders stay.").size(13),
+                text("Delete the project, its memory and all of its sessions? Files in your folders stay.").size(13),
                 row![
                     button(text("Delete project").size(13))
                         .style(button::danger)
@@ -1226,7 +1226,7 @@ impl App {
                 .on_press(Message::Project(Event::DeleteAsked(true)))
                 .into()
         };
-        let access = self.session(orchestrator).map(|chat| self.view_access(orchestrator, chat));
+        let access = self.session(orchestrator).map(|session| self.view_access(orchestrator, session));
         let content = column![
             text("Project settings").size(18),
             label("Name"),
@@ -1241,7 +1241,7 @@ impl App {
                 .padding(8)
                 .height(120),
             label("Orchestrator model"),
-            self.role_model_picker(Some(&project.orchestrator_model), move |m| Message::ChatModelSelected(orchestrator, m)),
+            self.role_model_picker(Some(&project.orchestrator_model), move |m| Message::SessionModelSelected(orchestrator, m)),
             label("Agents model"),
             self.role_model_picker(Some(&project.agent_model), move |m| {
                 Message::Project(Event::AgentModelChanged(id, m))
@@ -1261,7 +1261,7 @@ impl App {
 /// since its last reply, and its last reply.
 fn report_text(session: &Session, note: &str) -> String {
     let is_reply =
-        |m: &ChatMessage| m.role == Role::Assistant && m.tool_calls.is_empty() && !m.content.trim().is_empty();
+        |m: &SessionMessage| m.role == Role::Assistant && m.tool_calls.is_empty() && !m.content.trim().is_empty();
     let messages = &session.messages;
     let end = if messages.last().is_some_and(is_reply) { messages.len() - 1 } else { messages.len() };
     let start = messages[..end].iter().rposition(is_reply).map_or(0, |i| i + 1);
@@ -1277,7 +1277,7 @@ fn report_text(session: &Session, note: &str) -> String {
     text
 }
 
-/// A message that came from another chat in the project, set apart from
+/// A message that came from another session in the project, set apart from
 /// what the user wrote.
 pub(super) fn sent_message<'a>(from: &str, body: Element<'a, Message>) -> Element<'a, Message> {
     container(column![text(format!("From {from}")).size(12).style(text::secondary), body].spacing(6))

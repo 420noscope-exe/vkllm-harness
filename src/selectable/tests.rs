@@ -196,7 +196,7 @@ fn shift_click_extends() {
 }
 
 #[test]
-fn the_selection_survives_new_text_but_not_another_chat() {
+fn the_selection_survives_new_text_but_not_another_session() {
     let mut window = Window::new(lines(0, &["first", "last"]));
     window.drag((0.0, line(0)), (500.0, line(1)));
     window.rebuild(lines(0, &["first", "last and more", "new"]));
@@ -204,7 +204,7 @@ fn the_selection_survives_new_text_but_not_another_chat() {
     // Less text than was selected.
     window.rebuild(lines(0, &["fi"]));
     assert_eq!(window.copy().as_deref(), Some("fi"));
-    window.rebuild(lines(1, &["other", "chat"]));
+    window.rebuild(lines(1, &["other", "session"]));
     assert_eq!(window.copy(), None);
 }
 
@@ -243,9 +243,14 @@ fn links_open_on_click_but_not_on_drag() {
 fn markdown_looks_like_iced_draws_it_and_copies_as_text() {
     let content = markdown::Content::parse(SAMPLE);
     let theme = Theme::TokyoNight;
-    let mut stock = Window::new(iced::widget::markdown::view(content.items(), &theme));
-    let mut window = Window::new(area(0, markdown(content.items(), &theme)));
+    // Links and code blocks are meant to look different.
+    let same = SAMPLE.replace("[a link](https://example.com/)", "a link").replace("```", "");
+    let same = markdown::Content::parse(&same);
+    let mut stock = Window::new(iced::widget::markdown::view(same.items(), &theme));
+    let mut window = Window::new(area(0, markdown(same.items(), &theme)));
     assert!(window.pixels() == stock.pixels(), "the look changed");
+
+    let mut window = Window::new(area(0, markdown(content.items(), &theme)));
 
     window.drag((0.0, 0.0), (599.0, 5000.0));
     let expected = "Title\n\nFirst with bold, code and a link.\n\n• one\n• two\n\n3. three\n\n\

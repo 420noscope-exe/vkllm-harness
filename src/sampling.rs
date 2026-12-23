@@ -2,11 +2,11 @@
 // Copyright (C) 2026 Pasquale Nicola Popolizio
 //! Per-model request options for `/api/chat`: the sampling values each
 //! model's vendor recommends, and a context size large enough for long
-//! chats with tool results.
+//! sessions with tool results.
 
 use serde_json::{Map, Value};
 
-/// Context window, in tokens, asked for on every chat request. The server
+/// Context window, in tokens, asked for on every request. The server
 /// otherwise loads models with 32,768, which long tool loops outgrow.
 pub const CONTEXT_TOKENS: u64 = 131_072;
 
@@ -50,10 +50,10 @@ pub fn sampling_options(model: &str) -> Map<String, Value> {
         .collect()
 }
 
-/// The full `options` object for a chat request: sampling values, the
+/// The full `options` object for a request: sampling values, the
 /// context size and, with tools on, the stop string that ends Gemma's
 /// made-up tool results.
-pub fn chat_options(model: &str, tools: bool) -> Value {
+pub fn request_options(model: &str, tools: bool) -> Value {
     let mut options = sampling_options(model);
     options.insert("num_ctx".into(), CONTEXT_TOKENS.into());
     if tools {
@@ -70,7 +70,7 @@ mod tests {
     #[test]
     fn gemma4_gets_its_card_values() {
         assert_eq!(
-            chat_options("gemma4:26b", false),
+            request_options("gemma4:26b", false),
             json!({ "temperature": 1.0, "top_p": 0.95, "top_k": 64, "num_ctx": CONTEXT_TOKENS })
         );
     }
@@ -78,14 +78,14 @@ mod tests {
     #[test]
     fn nemotron_gets_its_card_values() {
         let expected = json!({ "temperature": 1.0, "top_p": 0.95, "num_ctx": CONTEXT_TOKENS });
-        assert_eq!(chat_options("nemotron-3.5-lightning", false), expected);
-        assert_eq!(chat_options("nemotron-3.5-lightning:latest", false), expected);
+        assert_eq!(request_options("nemotron-3.5-lightning", false), expected);
+        assert_eq!(request_options("nemotron-3.5-lightning:latest", false), expected);
     }
 
     #[test]
     fn qwen4_gets_thinking_mode_values() {
         assert_eq!(
-            chat_options("qwen4:35b-a3b", false),
+            request_options("qwen4:35b-a3b", false),
             json!({
                 "temperature": 1.0, "top_p": 0.95, "top_k": 20, "min_p": 0.0,
                 "presence_penalty": 0.0, "num_ctx": CONTEXT_TOKENS
@@ -95,7 +95,7 @@ mod tests {
 
     #[test]
     fn unknown_models_only_get_the_context_size() {
-        assert_eq!(chat_options("llama3:8b", false), json!({ "num_ctx": CONTEXT_TOKENS }));
+        assert_eq!(request_options("llama3:8b", false), json!({ "num_ctx": CONTEXT_TOKENS }));
         assert!(sampling_options("qwen3.6:35b").is_empty());
     }
 
@@ -106,10 +106,10 @@ mod tests {
 
     #[test]
     fn stop_is_merged_when_tools_are_on() {
-        let options = chat_options("gemma4:26b", true);
+        let options = request_options("gemma4:26b", true);
         assert_eq!(options["stop"], json!(["<|tool_response>"]));
         assert_eq!(options["top_k"], json!(64));
         assert_eq!(options["num_ctx"], json!(CONTEXT_TOKENS));
-        assert!(chat_options("gemma4:26b", false).get("stop").is_none());
+        assert!(request_options("gemma4:26b", false).get("stop").is_none());
     }
 }

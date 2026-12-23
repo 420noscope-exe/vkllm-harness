@@ -3,7 +3,7 @@
 """A tiny stand-in for a vkllm server, for trying the app without one.
 
 Serves /api/tags and a streamed /api/chat that replies with some markdown.
-Chat models report a small context window (4096 tokens) and token counts,
+Text models report a small context window (4096 tokens) and token counts,
 so the context meter fills and auto-compact runs after a few messages.
 Run: python3 tools/mock_server.py [port]   (default 11434)
 """
@@ -79,7 +79,7 @@ class Handler(BaseHTTPRequestHandler):
             self.json({"model": request["model"], "message": {"role": "assistant", "content": summary}, "done": True})
             return
         sys.stderr.write(
-            f"chat model={request['model']} messages={len(request['messages'])} tools={bool(request.get('tools'))} "
+            f"request model={request['model']} messages={len(request['messages'])} tools={bool(request.get('tools'))} "
             f"roles={[m['role'] for m in request['messages']]} "
             f"images={len(last.get('images', []))} has_file={'<file name=' in prompt}\n"
         )

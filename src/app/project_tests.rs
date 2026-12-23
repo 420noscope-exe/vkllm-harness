@@ -22,7 +22,7 @@ impl Fixture {
         let (app, _) = App::with_store(Store::at(dir.join("c"), dir.join("s")));
         let mut f = Self { app, dir, project: Uuid::nil(), orchestrator: Uuid::nil() };
         f.app.models = Models::Loaded(
-            [("big", ModelKind::Chat), ("small", ModelKind::Chat), ("paint", ModelKind::Image)]
+            [("big", ModelKind::Text), ("small", ModelKind::Text), ("paint", ModelKind::Image)]
                 .map(|(name, kind)| ModelInfo { name: name.into(), kind })
                 .to_vec(),
         );
@@ -46,26 +46,26 @@ impl Fixture {
 
     /// The user writes to the orchestrator.
     fn say(&mut self, text: &str) {
-        self.app.chat_input = text_editor::Content::with_text(text);
-        self.update(Message::SendChat);
+        self.app.reply_input = text_editor::Content::with_text(text);
+        self.update(Message::SendReply);
     }
 
-    fn stream(&mut self, chat: Uuid, event: ChatEvent) {
-        let run = self.app.turns[&chat].run;
-        self.update(Message::Stream(chat, run, event));
+    fn stream(&mut self, session: Uuid, event: ReplyEvent) {
+        let run = self.app.turns[&session].run;
+        self.update(Message::Stream(session, run, event));
     }
 
-    /// The chat's model replies with text and is done.
-    fn reply(&mut self, chat: Uuid, text: &str) {
-        self.stream(chat, ChatEvent::Delta(text.into()));
-        self.stream(chat, ChatEvent::Done);
+    /// The session's model replies with text and is done.
+    fn reply(&mut self, session: Uuid, text: &str) {
+        self.stream(session, ReplyEvent::Delta(text.into()));
+        self.stream(session, ReplyEvent::Done);
     }
 
-    /// The chat's model calls tools.
-    fn call(&mut self, chat: Uuid, calls: &[(&str, Value)]) {
+    /// The session's model calls tools.
+    fn call(&mut self, session: Uuid, calls: &[(&str, Value)]) {
         let calls = calls.iter().map(|(n, a)| ToolCall { function: FunctionCall::new(*n, a.clone()) }).collect();
-        self.stream(chat, ChatEvent::ToolCalls(calls));
-        self.stream(chat, ChatEvent::Done);
+        self.stream(session, ReplyEvent::ToolCalls(calls));
+        self.stream(session, ReplyEvent::Done);
     }
 
     /// Has the orchestrator start an agent and end its reply.
@@ -80,22 +80,22 @@ impl Fixture {
         self.app.sessions.iter().find(|s| s.title == name).expect("the agent").id
     }
 
-    fn busy(&self, chat: Uuid) -> bool {
-        self.app.is_streaming(chat)
+    fn busy(&self, session: Uuid) -> bool {
+        self.app.is_streaming(session)
     }
 
-    fn messages(&self, chat: Uuid) -> &[ChatMessage] {
-        &self.app.session(chat).unwrap().messages
+    fn messages(&self, session: Uuid) -> &[SessionMessage] {
+        &self.app.session(session).unwrap().messages
     }
 
-    /// The last tool result in a chat.
-    fn result(&self, chat: Uuid) -> &str {
-        &self.messages(chat).iter().rev().find(|m| m.role == Role::Tool).unwrap().content
+    /// The last tool result in a session.
+    fn result(&self, session: Uuid) -> &str {
+        &self.messages(session).iter().rev().find(|m| m.role == Role::Tool).unwrap().content
     }
 
-    /// The last message another session sent to a chat.
-    fn received(&self, chat: Uuid) -> &str {
-        &self.messages(chat).iter().rev().find(|m| m.from.is_some()).unwrap().content
+    /// The last message another session sent to a session.
+    fn received(&self, session: Uuid) -> &str {
+        &self.messages(session).iter().rev().find(|m| m.from.is_some()).unwrap().content
     }
 }
 
@@ -112,7 +112,7 @@ fn creating_a_project_opens_it() {
     assert_eq!(f.app.session(f.orchestrator).unwrap().model, "big");
     let saved = f.app.store.load_projects();
     assert_eq!((saved[0].0.name.as_str(), saved[0].1.len()), ("Game", 1));
-    // Its chats stay out of the Agents tab's files.
+    // Its sessions stay out of the Agents tab's files.
     assert!(f.app.store.load_sessions().is_empty());
 }
 
@@ -231,7 +231,7 @@ fn late_events_of_a_stopped_reply_are_ignored() {
     let old = f.app.turns[&f.orchestrator].run;
     f.update(Message::StopStreaming(f.orchestrator));
     f.say("two");
-    f.update(Message::Stream(f.orchestrator, old, ChatEvent::Done));
+    f.update(Message::Stream(f.orchestrator, old, ReplyEvent::Done));
     assert!(f.busy(f.orchestrator));
 }
 
@@ -251,7 +251,7 @@ fn an_orchestrator_does_not_run_on_forever() {
 }
 
 #[test]
-fn access_is_shared_by_all_chats() {
+fn access_is_shared_by_all_sessions() {
     let mut f = Fixture::new();
     let agent = f.start_agent("Art");
     let folder = f.dir.clone();
@@ -259,7 +259,7 @@ fn access_is_shared_by_all_chats() {
     f.update(Message::FolderChosen(f.orchestrator, Some(folder)));
     f.update(Message::WebAccessToggled(true));
     f.send(Event::AgentModelChanged(f.project, "big".into()));
-    f.update(Message::ChatModelSelected(f.orchestrator, "small".into()));
+    f.update(Message::SessionModelSelected(f.orchestrator, "small".into()));
     let check = |app: &App| {
         let agent = app.session(agent).unwrap();
         assert!(agent.web_access && agent.allowed_folders.len() == 1);
@@ -332,7 +332,7 @@ fn closing_the_app_keeps_a_note_for_the_orchestrator() {
 }
 
 #[test]
-fn deleting_a_project_removes_its_chats() {
+fn deleting_a_project_removes_its_sessions() {
     let mut f = Fixture::new();
     f.start_agent("Art");
     f.send(Event::Delete(f.project));
@@ -351,21 +351,21 @@ fn tabs_return_to_where_they_were() {
 }
 
 #[test]
-fn one_on_one_chats_run_side_by_side() {
+fn one_on_one_sessions_run_side_by_side() {
     let mut f = Fixture::new();
     f.send(Event::TabSelected(Tab::Agents));
     f.app.selected_model = Some("big".into());
-    let mut chats = Vec::new();
+    let mut sessions = Vec::new();
     for prompt in ["one", "two"] {
         f.update(Message::NewSessionClicked);
         f.app.new_prompt = text_editor::Content::with_text(prompt);
         f.update(Message::StartSession);
-        chats.push(f.app.open_chat().unwrap());
+        sessions.push(f.app.open_session().unwrap());
     }
-    assert!(f.busy(chats[0]) && f.busy(chats[1]));
-    f.reply(chats[0], "Hi one");
-    assert!(!f.busy(chats[0]) && f.busy(chats[1]));
-    assert_eq!(f.messages(chats[0]).last().unwrap().content, "Hi one");
+    assert!(f.busy(sessions[0]) && f.busy(sessions[1]));
+    f.reply(sessions[0], "Hi one");
+    assert!(!f.busy(sessions[0]) && f.busy(sessions[1]));
+    assert_eq!(f.messages(sessions[0]).last().unwrap().content, "Hi one");
 }
 
 #[test]
@@ -438,12 +438,12 @@ fn agents_that_keep_failing_pause_the_orchestrator() {
     f.app.settings.tool_round_limit = None;
     let agent = f.start_agent("Art");
     for _ in 0..2 {
-        f.stream(agent, ChatEvent::Error("no".into()));
+        f.stream(agent, ReplyEvent::Error("no".into()));
         assert!(f.busy(f.orchestrator));
         f.call(f.orchestrator, &[("message_agent", json!({ "agent": "Art", "message": "Again" }))]);
         f.reply(f.orchestrator, "Trying again.");
     }
-    f.stream(agent, ChatEvent::Error("no".into()));
+    f.stream(agent, ReplyEvent::Error("no".into()));
     assert!(!f.busy(f.orchestrator));
     assert!(f.app.error.as_ref().unwrap().contains("paused"));
     f.send(Event::Continue(f.project));
