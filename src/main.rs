@@ -5,6 +5,7 @@
 
 //! vkllm harness: a desktop chat client for a vkllm (Ollama-compatible) server.
 
+mod composer;
 mod app;
 
 fn main() -> iced::Result {

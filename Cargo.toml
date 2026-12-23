@@ -13,7 +13,7 @@ bytes = "1.12.2"
 chrono = { version = "0.4.45", features = ["serde"] }
 directories = "6.0.0"
 futures = "0.3.34"
-iced = { version = "0.14", features = ["markdown", "tokio", "image"] }
+iced = { version = "0.14", features = ["advanced", "markdown", "tokio", "image"] }
 iced_aw = { version = "0.14", default-features = false, features = ["menu"] }
 reqwest = { version = "0.12", default-features = false, features = ["json", "stream", "rustls-tls"] }
 rfd = "0.18"

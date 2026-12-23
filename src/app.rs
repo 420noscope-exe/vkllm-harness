@@ -10,13 +10,16 @@ use vkllm_harness::{search, web};
 use vkllm_harness::store::{Session, Settings, Store, DEFAULT_TOOL_ROUND_LIMIT};
 use iced::widget::{
     button, checkbox, column, container, image, markdown, pick_list, progress_bar, row, rule, scrollable, space, text,
-    text_editor, text_input, tooltip,
+    text_input, tooltip,
 };
 use iced::{event, task, window, Alignment, Element, Event, Fill, Length, Subscription, Task, Theme};
 use iced_aw::menu::{Item, Menu, MenuBar};
 use std::collections::HashMap;
 use std::path::PathBuf;
 use uuid::Uuid;
+
+use crate::composer::composer;
+use iced::widget::text_editor;
 
 const SIDEBAR_WIDTH: f32 = 250.0;
 const CHAT_SETTINGS_WIDTH: f32 = 280.0;
@@ -142,8 +145,8 @@ pub struct App {
     pending: Vec<Pending>,
     models: Models,
     selected_model: Option<String>,
-    new_prompt: String,
-    chat_input: String,
+    new_prompt: text_editor::Content,
+    chat_input: text_editor::Content,
     address_draft: String,
     search_draft: String,
     search: search::Client,
@@ -194,9 +197,9 @@ pub enum Message {
     RefreshModels,
     ModelsLoaded(Result<Vec<ModelInfo>, String>),
     ModelSelected(String),
-    NewPromptChanged(String),
+    NewPromptAction(text_editor::Action),
     StartSession,
-    ChatInputChanged(String),
+    ChatInputAction(text_editor::Action),
     SendChat,
     Stream(Uuid, ChatEvent),
     StopStreaming,
@@ -270,8 +273,8 @@ impl App {
             pending: Vec::new(),
             models: Models::Loading,
             selected_model: None,
-            new_prompt: String::new(),
-            chat_input: String::new(),
+            new_prompt: text_editor::Content::new(),
+            chat_input: text_editor::Content::new(),
             turn: None,
             show_chat_settings: false,
             pending_folders: Vec::new(),
@@ -723,7 +726,7 @@ impl App {
                 self.select_mode = None;
                 self.ensure_rendered(id);
                 self.screen = Screen::Chat(id);
-                self.chat_input.clear();
+                self.chat_input = text_editor::Content::new();
                 self.show_summary = false;
                 let model = self.session(id).map(|s| s.model.clone()).unwrap_or_default();
                 self.load_context_length(&model)
@@ -849,12 +852,12 @@ impl App {
                 self.selected_model = Some(model);
                 Task::none()
             }
-            Message::NewPromptChanged(prompt) => {
-                self.new_prompt = prompt;
+            Message::NewPromptAction(action) => {
+                self.new_prompt.perform(action);
                 Task::none()
             }
             Message::StartSession => {
-                let prompt = self.new_prompt.trim().to_string();
+                let prompt = self.new_prompt.text().trim().to_string();
                 let Some(model) = self.selected_model.clone() else {
                     self.error = Some("Pick a model first.".into());
                     return Task::none();
@@ -870,26 +873,26 @@ impl App {
                 let id = session.id;
                 self.sessions.insert(0, session);
                 self.rendered.insert(id, Vec::new());
-                self.new_prompt.clear();
+                self.new_prompt = text_editor::Content::new();
                 self.screen = Screen::Chat(id);
                 self.show_summary = false;
                 let model = self.session(id).map(|s| s.model.clone()).unwrap_or_default();
                 let length = self.load_context_length(&model);
                 Task::batch([self.send(id, prompt), length])
             }
-            Message::ChatInputChanged(input) => {
-                self.chat_input = input;
+            Message::ChatInputAction(action) => {
+                self.chat_input.perform(action);
                 Task::none()
             }
             Message::SendChat => {
                 let Screen::Chat(id) = self.screen else {
                     return Task::none();
                 };
-                let prompt = self.chat_input.trim().to_string();
+                let prompt = self.chat_input.text().trim().to_string();
                 if (prompt.is_empty() && self.pending.is_empty()) || self.turn.is_some() {
                     return Task::none();
                 }
-                self.chat_input.clear();
+                self.chat_input = text_editor::Content::new();
                 self.send(id, prompt)
             }
             Message::Stream(id, event) => {
@@ -1628,7 +1631,7 @@ impl App {
     }
 
     fn view_new_session(&self) -> Element<'_, Message> {
-        let has_input = !self.new_prompt.trim().is_empty() || !self.pending.is_empty();
+        let has_input = !self.new_prompt.text().trim().is_empty() || !self.pending.is_empty();
         let can_send = has_input && self.selected_model.is_some() && self.turn.is_none();
         let content = column![
             text(greeting()).size(34),
@@ -1640,16 +1643,18 @@ impl App {
         .push(self.view_pending())
         .push(row![
                 self.attach_button(),
-                text_input("Message the model…", &self.new_prompt)
-                    .on_input(Message::NewPromptChanged)
-                    .on_submit_maybe(can_send.then_some(Message::StartSession))
-                    .padding(12)
-                    .width(Fill),
+                composer(
+                    "Message the model…",
+                    &self.new_prompt,
+                    Message::NewPromptAction,
+                    can_send.then_some(Message::StartSession),
+                ),
                 button(text("Send").align_y(Alignment::Center))
                     .padding([12, 20])
                     .on_press_maybe(can_send.then_some(Message::StartSession)),
             ]
-            .spacing(8))
+            .spacing(8)
+            .align_y(Alignment::End))
         .spacing(18)
         .max_width(CONTENT_MAX_WIDTH);
 
@@ -1789,24 +1794,19 @@ impl App {
         .align_y(Alignment::Center)
         .padding([10, 16]);
 
+        let can_send = (!self.chat_input.text().trim().is_empty() || !self.pending.is_empty()) && self.turn.is_none();
         let action = if streaming {
             button(text("Stop")).style(button::danger).padding([12, 20]).on_press(Message::StopStreaming)
         } else {
-            let can_send = (!self.chat_input.trim().is_empty() || !self.pending.is_empty()) && self.turn.is_none();
             button(text("Send")).padding([12, 20]).on_press_maybe(can_send.then_some(Message::SendChat))
         };
         let input = row![
             self.attach_button(),
-            text_input("Reply…", &self.chat_input)
-                .on_input(Message::ChatInputChanged)
-                .on_submit(Message::SendChat)
-                .padding(12)
-                .width(Fill),
+            composer("Reply…", &self.chat_input, Message::ChatInputAction, can_send.then_some(Message::SendChat)),
+            row![].push(self.context_meter(session)).push(action).spacing(8).align_y(Alignment::Center),
         ]
-        .push(self.context_meter(session))
-        .push(action)
         .spacing(8)
-        .align_y(Alignment::Center);
+        .align_y(Alignment::End);
 
         column![
             header,
