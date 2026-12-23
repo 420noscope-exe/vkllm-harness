@@ -112,6 +112,8 @@ can follow and answer each of them.
   press Continue. "Stop orchestrator and agents" stops everything. The tool round
   limit in Settings also limits how often the orchestrator may start by itself
   before you write again.
+- The orchestrator's model has to be good at using tools. Very small ones, like
+  llama3.2:1b, usually aren't.
 - Requests go to the server as they come. If the orchestrator's and the agents'
   models don't fit in its memory together, it has to swap them, which is slow;
   using one model for both avoids that.
@@ -140,6 +142,8 @@ can follow and answer each of them.
   long and the model is told it was still running, which shows it started
   without crashing. The model can't see or click the window; it should check
   behaviour with builds and tests.
+- A model whose tool calls only fail or repeat earlier ones is stopped after
+  five such rounds in a row, whatever the tool round limit.
 - This is a guard against mistakes, not a full sandbox: a program you allow
   can still read files outside the folder by itself. Keep "Ask before
   running" on for models you don't trust.

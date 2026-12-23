@@ -15,7 +15,7 @@ use iced::widget::{
 };
 use iced::{event, task, window, Alignment, Element, Event, Fill, Length, Subscription, Task, Theme};
 use iced_aw::menu::{Item, Menu, MenuBar};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use uuid::Uuid;
 
@@ -129,6 +129,31 @@ struct Turn {
     /// The chat was compacted for the round about to start, so it isn't
     /// compacted again before that round's request.
     compacted: bool,
+    /// Tool calls made in this turn, with their results, to notice when the
+    /// model only repeats itself.
+    seen: HashSet<(String, String)>,
+    /// Rounds in a row that got nowhere.
+    stuck: u32,
+}
+
+/// How many rounds in a row may get nowhere before the turn is stopped. This
+/// holds even when tool rounds aren't limited.
+const MAX_STUCK_ROUNDS: u32 = 5;
+
+impl Turn {
+    fn new(run: u64, phase: Phase) -> Self {
+        Self {
+            run,
+            assistant: 0,
+            phase,
+            rounds: 0,
+            progress: None,
+            retried: false,
+            compacted: false,
+            seen: HashSet::new(),
+            stuck: 0,
+        }
+    }
 }
 
 enum Phase {
@@ -421,7 +446,7 @@ impl App {
         let run = self.next_run();
         self.turns.insert(
             id,
-            Turn { run, assistant: 0, phase: Phase::Approval(0), rounds: 0, progress: None, retried: false, compacted: false },
+            Turn::new(run, Phase::Approval(0)),
         );
         self.start_round(id)
     }
@@ -549,8 +574,7 @@ impl App {
                 turn.run = run;
             }
             None => {
-                let turn = Turn { run, assistant: 0, phase, rounds: 0, progress: None, retried: false, compacted: false };
-                self.turns.insert(id, turn);
+                self.turns.insert(id, Turn::new(run, phase));
             }
         }
         Some(task)
@@ -571,6 +595,9 @@ impl App {
             if self.only_waits_for_agents(id) {
                 return self.end_turn(id, projects::Ended::Replied);
             }
+            if let Some(error) = self.stuck(id) {
+                return self.end_turn(id, projects::Ended::Stuck(error));
+            }
             // Every call has a result: let the model continue.
             if let Some(limit) = self.settings.tool_round_limit
                 && rounds + 1 >= limit
@@ -587,6 +614,10 @@ impl App {
             let name = call.function.name.clone();
             return self.tool_done(id, index, format!("Error: The {name} tool isn't available in this chat."));
         }
+        // Not worth asking the user about.
+        if let Some(error) = tools::unreadable_error(&call) {
+            return self.tool_done(id, index, error);
+        }
         if call.needs_approval() && session.ask_before_running {
             if let Some(turn) = self.turns.get_mut(&id) {
                 turn.phase = Phase::Approval(index);
@@ -594,6 +625,35 @@ impl App {
             return Task::none();
         }
         self.run_tool(id, index, call)
+    }
+
+    /// Looks at the round of tool calls that just ended. A round gets nowhere
+    /// when each call failed or gave the same result as before in this turn.
+    /// After too many of those in a row, returns why the turn should stop.
+    fn stuck(&mut self, id: Uuid) -> Option<String> {
+        let session = self.sessions.iter().find(|s| s.id == id)?;
+        let turn = self.turns.get_mut(&id)?;
+        let calls = &session.messages.get(turn.assistant)?.tool_calls;
+        let results = session.messages.get(turn.assistant + 1..)?;
+        let mut progress = false;
+        let mut last_error = None;
+        for (call, result) in calls.iter().zip(results) {
+            let new = turn.seen.insert((call.function.name.clone() + &call.function.arguments.to_string(), result.content.clone()));
+            let failed = result.content.starts_with("Error: ");
+            progress |= new && !failed;
+            if failed {
+                last_error = Some(projects::one_line(&result.content, 300));
+            }
+        }
+        turn.stuck = if progress { 0 } else { turn.stuck + 1 };
+        if turn.stuck < MAX_STUCK_ROUNDS {
+            return None;
+        }
+        let detail = last_error.map(|e| format!(" The last one: \"{e}\"")).unwrap_or_default();
+        Some(format!(
+            "{} was stopped: its last {MAX_STUCK_ROUNDS} rounds of tool calls all failed or repeated earlier ones.{detail}",
+            session.model
+        ))
     }
 
     fn run_tool(&mut self, id: Uuid, index: usize, call: ToolCall) -> Task<Message> {

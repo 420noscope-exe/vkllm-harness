@@ -7,9 +7,11 @@
 use super::*;
 use iced::widget::{column, row};
 use iced_aw::{TabBar, TabLabel};
-use std::collections::HashSet;
 use vkllm_harness::project::{Link, Project, Role as ProjectRole, MAX_WORKING_AGENTS};
 
+/// How many agents in a row may fail before the orchestrator waits for the
+/// user instead of trying again.
+const MAX_FAILED_AGENTS: u32 = 3;
 const PANE_WIDTH: f32 = 390.0;
 /// Most characters of an agent's reply that are sent to the orchestrator.
 const REPORT_MAX_CHARS: usize = 16_000;
@@ -43,6 +45,8 @@ pub enum Ended {
     Replied,
     Failed(String),
     RoundLimit(u32),
+    /// Its tool calls got nowhere; the text says which model and why.
+    Stuck(String),
     StoppedByUser,
     StoppedByOrchestrator,
     /// The user compacted the chat; there was no reply.
@@ -77,6 +81,8 @@ pub struct State {
     /// How often each orchestrator started by itself, on agents' reports,
     /// since the user last wrote.
     unattended: HashMap<Uuid, u32>,
+    /// How many agents of each project failed in a row.
+    failures: HashMap<Uuid, u32>,
 }
 
 #[derive(Debug, Clone)]
@@ -144,6 +150,7 @@ impl State {
             confirm_delete: false,
             held: HashSet::new(),
             unattended: HashMap::new(),
+            failures: HashMap::new(),
         }
     }
 
@@ -301,6 +308,7 @@ impl App {
     pub(super) fn resume_project(&mut self, chat: Uuid) {
         if let Some(link) = self.link(chat) {
             self.projects.unattended.remove(&link.project);
+            self.projects.failures.remove(&link.project);
             if link.role == ProjectRole::Orchestrator {
                 self.projects.held.remove(&link.project);
             }
@@ -366,6 +374,9 @@ impl App {
             match ended {
                 Ended::Failed(e) => self.error = Some(e),
                 Ended::RoundLimit(limit) => self.error = Some(limit_error(limit)),
+                Ended::Stuck(e) => {
+                    self.error = Some(format!("{e} Send a message to go on, or pick a larger model in the chat settings."));
+                }
                 _ => {}
             }
             return Task::none();
@@ -375,6 +386,12 @@ impl App {
                 Ended::Replied | Ended::Compacted => return self.wake_orchestrator(link.project),
                 Ended::Failed(e) => self.error = Some(e),
                 Ended::RoundLimit(limit) => self.error = Some(limit_error(limit)),
+                Ended::Stuck(e) => {
+                    self.error = Some(format!(
+                        "The orchestrator {e} Small models often can't handle an orchestrator's tools: pick a larger one \
+                         in the project settings, then send a message to go on."
+                    ));
+                }
                 Ended::StoppedByUser | Ended::StoppedByOrchestrator | Ended::AppClosed => {}
             }
             self.projects.held.insert(link.project);
@@ -382,6 +399,15 @@ impl App {
         }
 
         let more = self.session(chat).is_some_and(|s| !s.inbox.is_empty());
+        match ended {
+            Ended::Replied => {
+                self.projects.failures.remove(&link.project);
+            }
+            Ended::Failed(_) | Ended::RoundLimit(_) | Ended::Stuck(_) => {
+                *self.projects.failures.entry(link.project).or_insert(0) += 1;
+            }
+            _ => {}
+        }
         let (report, wake) = match ended {
             // The orchestrator asked for this, or nothing was said.
             Ended::StoppedByOrchestrator | Ended::Compacted => (None, false),
@@ -390,6 +416,11 @@ impl App {
                 let name = self.session(chat).map(|s| s.title.clone()).unwrap_or_default();
                 self.error = Some(format!("Agent \"{name}\" stopped: {e}"));
                 (Some(format!("(The app: this agent stopped because of an error: {e})\n\n")), true)
+            }
+            Ended::Stuck(e) => {
+                let name = self.session(chat).map(|s| s.title.clone()).unwrap_or_default();
+                self.error = Some(format!("Agent \"{name}\" {e}"));
+                (Some(format!("(The app: this agent {e})\n\n")), true)
             }
             Ended::RoundLimit(limit) => (
                 Some(format!(
@@ -406,6 +437,14 @@ impl App {
         let continues = more && matches!(report.as_deref(), Some(""));
         if let Some(note) = report {
             self.report(link.project, chat, &note);
+        }
+        let failures = self.projects.failures.get(&link.project).copied().unwrap_or(0);
+        if wake && failures >= MAX_FAILED_AGENTS && self.projects.held.insert(link.project) {
+            let last = self.error.take().map(|e| format!(" {e}")).unwrap_or_default();
+            self.error = Some(format!(
+                "Agents failed {failures} times in a row, so the orchestrator is paused. Press Continue in the project \
+                 to let it try again, or pick another agents model in the project settings.{last}"
+            ));
         }
         let agent = if continues { self.start_turn(chat) } else { Task::none() };
         let orchestrator = if wake { self.wake_orchestrator(link.project) } else { Task::none() };
@@ -708,6 +747,7 @@ impl App {
             Event::Continue(project) => {
                 self.projects.held.remove(&project);
                 self.projects.unattended.remove(&project);
+                self.projects.failures.remove(&project);
                 return self.wake_orchestrator(project);
             }
             Event::StopAll(project) => {
@@ -791,6 +831,7 @@ impl App {
                 self.projects.list.retain(|p| p.id != id);
                 self.projects.held.remove(&id);
                 self.projects.unattended.remove(&id);
+                self.projects.failures.remove(&id);
                 self.screen = Screen::NewProject;
             }
         }
@@ -1247,7 +1288,7 @@ pub(super) fn sent_message<'a>(from: &str, body: Element<'a, Message>) -> Elemen
 }
 
 /// Text on one line, cut to `max` characters.
-fn one_line(text: &str, max: usize) -> String {
+pub(super) fn one_line(text: &str, max: usize) -> String {
     let line = text.split_whitespace().collect::<Vec<_>>().join(" ");
     if line.chars().count() <= max {
         return line;

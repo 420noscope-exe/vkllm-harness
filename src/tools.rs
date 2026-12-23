@@ -74,9 +74,20 @@ fn as_object(value: Value) -> Value {
     }
 }
 
-/// The error for a call whose arguments couldn't be read, if this is one.
+/// The error for a call whose arguments couldn't be read or hold no values,
+/// if this is one.
 pub fn unreadable_error(call: &ToolCall) -> Option<String> {
     let args = call.function.arguments.as_object()?;
+    if let Some(Value::Object(properties)) = args.get("properties") {
+        // Small models (llama3.2:1b) send the tool's schema back.
+        let example: serde_json::Map<String, Value> = properties.keys().map(|k| (k.clone(), json!("..."))).collect();
+        return Some(format!(
+            "Error: This {} call holds the description of its arguments, not values for them. Call it again with \
+             your own values, like {}.",
+            call.function.name,
+            Value::Object(example)
+        ));
+    }
     if !args.contains_key(UNREADABLE_KEY) {
         return None;
     }
@@ -117,6 +128,7 @@ fn normalize_arguments(name: &str, arguments: Value) -> Value {
     let mut arguments = arguments;
     for _ in 0..2 {
         match &arguments {
+            Value::String(text) if text.trim().is_empty() => arguments = json!({}),
             Value::String(text) => match serde_json::from_str::<Value>(text.trim()) {
                 Ok(parsed) => arguments = parsed,
                 // Gemma's own syntax, `{key:<|"|>value<|"|>}`, passed on
@@ -143,6 +155,13 @@ fn normalize_arguments(name: &str, arguments: Value) -> Value {
                 }
             }
         }
+    }
+    // Values in the place where the schema has their descriptions.
+    if let Some(Value::Object(properties)) = arguments.get("properties")
+        && !properties.is_empty()
+        && properties.values().all(|v| !v.is_object())
+    {
+        return normalize_arguments(name, Value::Object(properties.clone()));
     }
     let Value::Object(mut obj) = as_object(arguments) else { unreachable!() };
     if obj.contains_key(UNREADABLE_KEY) {
@@ -1810,6 +1829,18 @@ mod tests {
         // A call built in code with string arguments is still sent as an object.
         let raw = call("read_file", json!("oops"));
         assert!(serde_json::to_value(&raw).unwrap()["function"]["arguments"].is_object());
+    }
+
+    #[test]
+    fn a_schema_sent_back_as_arguments_is_explained() {
+        let schema = json!({ "type": "object", "properties": { "path": { "type": "string" } }, "required": ["path"] });
+        let error = unreadable_error(&call("read_file", parsed("read_file", schema))).unwrap();
+        assert!(error.contains(r#"{"path":"..."}"#), "{error}");
+        let values = json!({ "type": "object", "properties": { "path": "a.txt" } });
+        assert_eq!(parsed("read_file", values), json!({ "path": "a.txt" }));
+        // Nothing at all is fine for a tool without arguments.
+        assert_eq!(parsed("read_project_memory", json!("")), json!({}));
+        assert!(unreadable_error(&call("read_project_memory", json!({}))).is_none());
     }
 
     #[test]

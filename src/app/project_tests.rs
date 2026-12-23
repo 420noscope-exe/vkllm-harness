@@ -391,3 +391,61 @@ fn an_orchestrator_that_only_checks_waits_for_the_report() {
     assert!(f.busy(f.orchestrator));
     assert_eq!(f.received(f.orchestrator), "Drew a cat.");
 }
+
+/// What llama3.2:1b sends: the schema instead of values, next to a call that
+/// works but never changes.
+fn useless_round(f: &mut Fixture) {
+    let schema = json!({ "type": "object", "properties": { "task": { "type": "string" } }, "required": ["task"] });
+    f.call(f.orchestrator, &[("create_agent", schema), ("read_project_memory", json!(""))]);
+}
+
+#[test]
+fn a_model_that_gets_nowhere_is_stopped_without_a_round_limit() {
+    let mut f = Fixture::new();
+    f.app.settings.tool_round_limit = None;
+    f.say("go");
+    // The first round reads the memory, which is new.
+    for _ in 0..MAX_STUCK_ROUNDS {
+        useless_round(&mut f);
+        assert!(f.busy(f.orchestrator));
+    }
+    useless_round(&mut f);
+    assert!(!f.busy(f.orchestrator));
+    let error = f.app.error.clone().unwrap();
+    assert!(error.contains("The orchestrator big was stopped") && error.contains("not values"), "{error}");
+    // The user can go on.
+    f.say("again");
+    assert!(f.busy(f.orchestrator));
+}
+
+#[test]
+fn work_between_failures_keeps_a_model_going() {
+    let mut f = Fixture::new();
+    f.say("go");
+    for i in 0..MAX_STUCK_ROUNDS * 3 {
+        if i % 3 == 0 {
+            f.call(f.orchestrator, &[("add_to_project_memory", json!({ "text": format!("Note {i}") }))]);
+        } else {
+            f.call(f.orchestrator, &[("message_agent", json!({ "agent": "Nobody", "message": "Hi" }))]);
+        }
+    }
+    assert!(f.busy(f.orchestrator));
+}
+
+#[test]
+fn agents_that_keep_failing_pause_the_orchestrator() {
+    let mut f = Fixture::new();
+    f.app.settings.tool_round_limit = None;
+    let agent = f.start_agent("Art");
+    for _ in 0..2 {
+        f.stream(agent, ChatEvent::Error("no".into()));
+        assert!(f.busy(f.orchestrator));
+        f.call(f.orchestrator, &[("message_agent", json!({ "agent": "Art", "message": "Again" }))]);
+        f.reply(f.orchestrator, "Trying again.");
+    }
+    f.stream(agent, ChatEvent::Error("no".into()));
+    assert!(!f.busy(f.orchestrator));
+    assert!(f.app.error.as_ref().unwrap().contains("paused"));
+    f.send(Event::Continue(f.project));
+    assert!(f.busy(f.orchestrator));
+}
