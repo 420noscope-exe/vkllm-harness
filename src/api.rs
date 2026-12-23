@@ -55,11 +55,15 @@ pub struct ChatMessage {
     /// For `Role::Tool` messages, which tool produced this output.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tool_name: Option<String>,
+    /// For user messages another session of a project sent, who that was,
+    /// like `agent "Tests"`. `None` means the user wrote it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub from: Option<String>,
 }
 
 impl ChatMessage {
     pub fn user(content: impl Into<String>, attachments: Vec<Attachment>) -> Self {
-        Self { role: Role::User, content: content.into(), attachments, tool_calls: Vec::new(), tool_name: None }
+        Self { role: Role::User, content: content.into(), attachments, tool_calls: Vec::new(), tool_name: None, from: None }
     }
 
     pub fn assistant(content: impl Into<String>) -> Self {
@@ -69,7 +73,13 @@ impl ChatMessage {
             attachments: Vec::new(),
             tool_calls: Vec::new(),
             tool_name: None,
+            from: None,
         }
+    }
+
+    /// A message from another session of the same project.
+    pub fn from_session(from: impl Into<String>, content: impl Into<String>) -> Self {
+        Self { from: Some(from.into()), ..Self::user(content, Vec::new()) }
     }
 
     pub fn tool_result(tool_name: impl Into<String>, output: impl Into<String>) -> Self {
@@ -79,11 +89,12 @@ impl ChatMessage {
             attachments: Vec::new(),
             tool_calls: Vec::new(),
             tool_name: Some(tool_name.into()),
+            from: None,
         }
     }
 
     fn system(content: String) -> Self {
-        Self { role: Role::System, content, attachments: Vec::new(), tool_calls: Vec::new(), tool_name: None }
+        Self { role: Role::System, content, attachments: Vec::new(), tool_calls: Vec::new(), tool_name: None, from: None }
     }
 
     /// The message in the shape `/api/chat` expects: images go in `images`

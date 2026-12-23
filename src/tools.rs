@@ -171,6 +171,18 @@ fn normalize_arguments(name: &str, arguments: Value) -> Value {
             rename("content", &["contents", "text", "data", "body"]);
         }
         "web_search" => rename("query", &["q", "search", "search_query", "term"]),
+        "create_agent" => {
+            rename("name", &["agent", "agent_name", "title"]);
+            rename("task", &["prompt", "instructions", "message", "description", "goal"]);
+        }
+        "message_agent" => {
+            rename("agent", &["name", "agent_name", "to"]);
+            rename("message", &["text", "content", "prompt", "task", "instructions"]);
+        }
+        "check_agents" | "stop_agent" => rename("agent", &["name", "agent_name"]),
+        "add_to_project_memory" | "rewrite_project_memory" => {
+            rename("text", &["content", "contents", "note", "memory", "entry", "body"]);
+        }
         "fetch_url" | "read_search_result" => rename("url", &["link", "href", "uri", "address"]),
         _ => {}
     }
@@ -295,6 +307,14 @@ impl ToolCall {
             "fetch_url" => format!("Fetch: {}", s("url")),
             "web_search" => format!("Search: {}", s("query")),
             "read_search_result" => format!("Read result: {}", s("url")),
+            "create_agent" => format!("Create agent: {}\n{}", s("name"), s("task")),
+            "message_agent" => format!("Message agent {}: {}", s("agent"), s("message")),
+            "check_agents" if s("agent").is_empty() => "Check on all agents".into(),
+            "check_agents" => format!("Check on agent: {}", s("agent")),
+            "stop_agent" => format!("Stop agent: {}", s("agent")),
+            "read_project_memory" => "Read project memory".into(),
+            "add_to_project_memory" => format!("Add to project memory:\n{}", s("text")),
+            "rewrite_project_memory" => "Rewrite project memory".into(),
             other => format!("{other}: {args}"),
         }
     }
@@ -364,8 +384,22 @@ pub fn has_text_tool_calls(content: &str) -> bool {
 }
 
 /// The tools the harness offers, by name.
-const TOOL_NAMES: [&str; 7] =
-    ["list_directory", "read_file", "write_file", "run_command", "fetch_url", "web_search", "read_search_result"];
+const TOOL_NAMES: &[&str] = &[
+    "list_directory",
+    "read_file",
+    "write_file",
+    "run_command",
+    "fetch_url",
+    "web_search",
+    "read_search_result",
+    "create_agent",
+    "message_agent",
+    "check_agents",
+    "stop_agent",
+    "read_project_memory",
+    "add_to_project_memory",
+    "rewrite_project_memory",
+];
 
 /// Gemma's quote token: strings are written as `<|"|>text<|"|>`.
 const GEMMA_QUOTE: &str = "<|\"|>";

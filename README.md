@@ -9,7 +9,10 @@ Runs on Linux, macOS and Windows.
 - **Settings** (bottom left): set the server address, such as `127.0.0.1:11434`.
   `http://` is added if you leave it out. Saving (Enter or "Save and connect")
   reconnects and reloads models, and Settings stays open to show the result.
+- **Tabs** (above the left pane): "Agents" for one-on-one chats with a model,
+  "Projects" for an orchestrator that hands work to agents.
 - **Left pane**: "New Session +" followed by every saved chat, newest first.
+  On the Projects tab, "New Project +" followed by every project.
 - **New session view**: greeting, model dropdown (chat models from
   `/api/tags`; image and embedding models are left out), prompt
   box and Send button. Sending starts a chat.
@@ -83,6 +86,36 @@ Runs on Linux, macOS and Windows.
   marks where the model's full view starts, with "Show summary". Click the
   meter to compact sooner.
 
+### Projects
+
+A project has a name, a goal, a model for the orchestrator and a model for its
+agents. You talk to the orchestrator; it starts agents for the work, and you
+can follow and answer each of them.
+
+- **Orchestrator**: gets `create_agent`, `message_agent`, `check_agents` and
+  `stop_agent` on top of the usual tools. Agents work at the same time, up to
+  six at once, each in its own chat. When one finishes, the app sends its last
+  reply to the orchestrator, which then goes on by itself. An orchestrator that
+  only keeps checking on working agents is ended until the next report.
+- **Right pane, Agents**: every agent and what it is doing. Open one to read its
+  chat, write to it, stop it or delete it. An agent waiting for approval also
+  shows above the orchestrator's message box, with the same buttons.
+- **Right pane, Memory**: `project_memory.md`, notes that every chat in the
+  project sees. You can edit it, agents can add to it, and the orchestrator can
+  also rewrite it. It is a plain file, so any editor works too.
+- **Right pane, Project settings**: name, goal, both models, web and search
+  access, folders, and whether to ask before commands run. They apply to the
+  orchestrator and all agents. "Always allow" also covers the whole project.
+- You can write to the orchestrator or an agent while it works; it reads the
+  message before its next step.
+- **Stop** on the orchestrator holds back agents' reports until you write or
+  press Continue. "Stop orchestrator and agents" stops everything. The tool round
+  limit in Settings also limits how often the orchestrator may start by itself
+  before you write again.
+- Requests go to the server as they come. If the orchestrator's and the agents'
+  models don't fit in its memory together, it has to swap them, which is slow;
+  using one model for both avoids that.
+
 ### Safety rules for tools
 
 - Every path is resolved (following symlinks) and must be inside a granted
@@ -112,6 +145,7 @@ Runs on Linux, macOS and Windows.
   running" on for models you don't trust.
 - Chats and settings are saved as JSON:
   - Linux: `~/.config/vkllm-harness/settings.json`, `~/.local/share/vkllm-harness/sessions/`
+    and `~/.local/share/vkllm-harness/projects/`
   - macOS: `~/Library/Application Support/vkllm-harness/`
   - Windows: `%APPDATA%\vkllm-harness\`
   - Set `VKLLM_HARNESS_HOME` to keep everything in one folder instead.
@@ -177,6 +211,8 @@ cargo run --example context_check -- localhost:11434 gemma4:26b
 - `src/search.rs`: the local-search client.
 - `src/web.rs`: fetching pages, HTML to Markdown, the public-address check.
 - `src/selectable.rs`: chat text the mouse can select.
+- `src/project.rs`: a project's settings, prompts and tools.
+- `src/app/projects.rs`: running a project's chats, and the Projects tab.
 - `src/app.rs`: Iced state, update logic and views (the binary).
 - `src/lib.rs`: everything else, also used by `examples/live_check.rs`.
 

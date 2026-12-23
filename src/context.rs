@@ -79,16 +79,47 @@ fn task_index(messages: &[ChatMessage]) -> Option<usize> {
 /// original task with the summary added, then the recent messages.
 pub fn wire_history(messages: &[ChatMessage], compaction: Option<&Compaction>) -> Vec<ChatMessage> {
     let Some(compaction) = compaction else {
-        return messages.to_vec();
+        return name_senders(messages.to_vec());
     };
     let Some(task) = task_index(messages).filter(|&t| t < compaction.upto) else {
-        return messages.to_vec();
+        return name_senders(messages.to_vec());
     };
     let mut first = messages[task].clone();
     first.content.push_str(&summary_note(&compaction.summary));
     let mut history = vec![first];
     history.extend_from_slice(messages.get(compaction.upto..).unwrap_or_default());
-    history
+    name_senders(history)
+}
+
+/// Says in the text who sent each message that came from another session of
+/// the project, since to the model they all look like the user's. Several in
+/// a row (reports that came in together) are joined into one message: some
+/// chat templates want user and assistant to take turns.
+fn name_senders(messages: Vec<ChatMessage>) -> Vec<ChatMessage> {
+    if messages.iter().all(|m| m.from.is_none()) {
+        return messages;
+    }
+    let mut out: Vec<ChatMessage> = Vec::with_capacity(messages.len());
+    let mut last_was_sent = false;
+    for mut message in messages {
+        let sent = message.from.take();
+        let is_user = message.role == Role::User;
+        if let Some(from) = &sent {
+            message.content = format!("[Message from {from}, not from the user]\n{}", message.content);
+        } else if last_was_sent && is_user {
+            message.content = format!("[Message from the user]\n{}", message.content);
+        }
+        match out.last_mut() {
+            Some(last) if is_user && last.role == Role::User && (sent.is_some() || last_was_sent) => {
+                last.content.push_str("\n\n");
+                last.content.push_str(&message.content);
+                last.attachments.append(&mut message.attachments);
+            }
+            _ => out.push(message),
+        }
+        last_was_sent = is_user && (sent.is_some() || last_was_sent);
+    }
+    out
 }
 
 fn summary_note(summary: &str) -> String {
@@ -210,6 +241,7 @@ pub fn summary_request(
             attachments: Vec::new(),
             tool_calls: Vec::new(),
             tool_name: None,
+            from: None,
         },
         ChatMessage::user(prompt, Vec::new()),
     ]
@@ -217,7 +249,7 @@ pub fn summary_request(
 
 fn transcript_entry(message: &ChatMessage) -> String {
     let who = match message.role {
-        Role::User => "User".to_string(),
+        Role::User => message.from.as_ref().map_or_else(|| "User".to_string(), |from| format!("Message from {from}")),
         Role::Assistant => "Assistant".to_string(),
         Role::Tool => format!("Tool result ({})", message.tool_name.as_deref().unwrap_or("tool")),
         Role::System => "System".to_string(),
@@ -233,8 +265,26 @@ fn transcript_entry(message: &ChatMessage) -> String {
     format!("[{who}]\n{}", body.trim())
 }
 
+/// The end of a chat as text, for the orchestrator to check on an agent:
+/// as many of the latest messages as fit in `max_chars`.
+pub fn recent_transcript(messages: &[ChatMessage], max_chars: usize) -> String {
+    let mut parts: Vec<String> = Vec::new();
+    let mut total = 0;
+    for message in messages.iter().rev() {
+        let entry = shorten(&transcript_entry(message), max_chars / 2);
+        total += entry.chars().count() + 2;
+        if total > max_chars && !parts.is_empty() {
+            parts.push("[Earlier messages left out.]".into());
+            break;
+        }
+        parts.push(entry);
+    }
+    parts.reverse();
+    parts.join("\n\n")
+}
+
 /// Keeps the start and end of a long text.
-fn shorten(text: &str, max_chars: usize) -> String {
+pub fn shorten(text: &str, max_chars: usize) -> String {
     let count = text.chars().count();
     if count <= max_chars {
         return text.to_string();
@@ -350,6 +400,37 @@ mod tests {
         assert!(prompt.len() < 8_000);
         assert!(prompt.contains("step 44"));
         assert!(!prompt.contains("step 45"));
+    }
+
+    #[test]
+    fn names_who_sent_a_message() {
+        let messages = vec![
+            user("Build it"),
+            ChatMessage::assistant("Started two agents."),
+            ChatMessage::from_session("agent \"A\"", "done"),
+            ChatMessage::from_session("agent \"B\"", "failed"),
+            user("How is it going?"),
+        ];
+        let wire = wire_history(&messages, None);
+        assert_eq!(wire.len(), 3);
+        assert_eq!(wire[0].content, "Build it");
+        assert_eq!(
+            wire[2].content,
+            "[Message from agent \"A\", not from the user]\ndone\n\n\
+             [Message from agent \"B\", not from the user]\nfailed\n\n\
+             [Message from the user]\nHow is it going?"
+        );
+        // Plain chats go out as they are.
+        let plain = vec![user("a"), user("b")];
+        assert_eq!(wire_history(&plain, None).len(), 2);
+    }
+
+    #[test]
+    fn recent_transcript_keeps_the_end() {
+        let text = recent_transcript(&agent_run(50), 3_000);
+        assert!(text.starts_with("[Earlier messages left out.]"));
+        assert!(text.contains("step 49") && !text.contains("step 1\n"));
+        assert!(text.chars().count() < 3_100);
     }
 
     #[test]
