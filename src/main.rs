@@ -7,6 +7,7 @@
 
 mod composer;
 mod app;
+mod selectable;
 
 fn main() -> iced::Result {
     iced::application(app::App::boot, app::App::update, app::App::view)
