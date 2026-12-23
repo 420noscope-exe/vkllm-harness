@@ -4,6 +4,8 @@ A desktop app for getting work done with models on a vkllm server, built with
 Rust and Iced. vkllm speaks the Ollama HTTP API, so this also works against a
 plain Ollama server. Runs on Linux, macOS and Windows.
 
+![A Project Session: the orchestrator's session in the middle, its agents on the right, and one agent asking to run a command](assets/screenshot.png)
+
 ## What works now
 
 - **Settings** (bottom left): set the server address, such as `127.0.0.1:11434`.
