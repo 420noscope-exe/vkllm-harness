@@ -3,7 +3,7 @@ name = "vkllm-harness"
 version = "0.1.0"
 edition = "2024"
 license = "AGPL-3.0-or-later"
-description = "Desktop chat app for a vkllm (Ollama-compatible) server"
+description = "Desktop app for working with models on a vkllm (Ollama-compatible) server"
 
 [dependencies]
 base64 = "0.23.1"
@@ -14,7 +14,7 @@ chrono = { version = "0.4.45", features = ["serde"] }
 directories = "6.0.0"
 futures = "0.3.34"
 iced = { version = "0.14", features = ["advanced", "markdown", "tokio", "image"] }
-iced_aw = { version = "0.14", default-features = false, features = ["menu"] }
+iced_aw = { version = "0.14", default-features = false, features = ["menu", "tab_bar"] }
 reqwest = { version = "0.12", default-features = false, features = ["json", "stream", "rustls-tls"] }
 rfd = "0.18"
 serde = { version = "1.0.229", features = ["derive"] }

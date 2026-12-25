@@ -2,12 +2,12 @@
 // Copyright (C) 2026 Pasquale Nicola Popolizio
 //! Application state, update logic and views.
 
-use crate::selectable;
-use vkllm_harness::api::{Attachment, ChatEvent, ChatMessage, Client, ImageOptions, ModelInfo, ModelKind, Role};
+use crate::{selectable, theme};
+use vkllm_harness::api::{Attachment, ReplyEvent, SessionMessage, Client, ImageOptions, ModelInfo, ModelKind, Role};
 use vkllm_harness::attach;
 use vkllm_harness::context::{self, Compaction};
 use vkllm_harness::tools::{self, Abilities, Sandbox, ToolCall};
-use vkllm_harness::{search, web};
+use vkllm_harness::{project, search, web};
 use vkllm_harness::store::{Session, Settings, Store, DEFAULT_TOOL_ROUND_LIMIT};
 use iced::widget::{
     button, checkbox, column, container, image, markdown, pick_list, progress_bar, row, rule, scrollable, space, text,
@@ -15,26 +15,32 @@ use iced::widget::{
 };
 use iced::{event, task, window, Alignment, Element, Event, Fill, Length, Subscription, Task, Theme};
 use iced_aw::menu::{Item, Menu, MenuBar};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use uuid::Uuid;
 
 use crate::composer::composer;
 use iced::widget::text_editor;
 
+mod projects;
+#[cfg(test)]
+mod project_tests;
 #[cfg(test)]
 mod settings_tests;
 
 const SIDEBAR_WIDTH: f32 = 250.0;
-const CHAT_SETTINGS_WIDTH: f32 = 280.0;
+const SESSION_SETTINGS_WIDTH: f32 = 280.0;
 const CONTENT_MAX_WIDTH: f32 = 860.0;
 
 /// What the main view is showing.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Screen {
     NewSession,
-    Chat(Uuid),
+    Session(Uuid),
     Settings,
+    NewProject,
+    /// A project: its orchestrator's session, with the project pane beside it.
+    Project(Uuid),
 }
 
 #[derive(Debug, Clone)]
@@ -44,14 +50,14 @@ enum Models {
     Failed(String),
 }
 
-/// What the chat view needs to draw one message, prepared once.
+/// What the session view needs to draw one message, prepared once.
 struct Rendered {
     markdown: markdown::Content,
     images: Vec<image::Handle>,
 }
 
 impl Rendered {
-    fn new(message: &ChatMessage) -> Self {
+    fn new(message: &SessionMessage) -> Self {
         Self {
             markdown: markdown::Content::parse(&message.content),
             images: message.attachments.iter().filter_map(attach::image_handle).collect(),
@@ -107,9 +113,11 @@ const STEP_CHOICES: &[Steps] =
 const ATTACHED_PAGE_MAX_CHARS: usize = 100_000;
 const URL_INPUT_ID: &str = "url-input";
 
-/// The chat that is busy answering, and what it is doing.
+/// What a session that is busy answering is doing.
 struct Turn {
-    session: Uuid,
+    /// Tells this step's stream or tool apart from an earlier one that was
+    /// stopped but had already sent something.
+    run: u64,
     /// Index of the assistant message whose tool calls are being handled.
     assistant: usize,
     phase: Phase,
@@ -118,9 +126,34 @@ struct Turn {
     progress: Option<(u32, u32)>,
     /// Whether an empty reply after tool results was already asked again.
     retried: bool,
-    /// The chat was compacted for the round about to start, so it isn't
+    /// The session was compacted for the round about to start, so it isn't
     /// compacted again before that round's request.
     compacted: bool,
+    /// Tool calls made in this turn, with their results, to notice when the
+    /// model only repeats itself.
+    seen: HashSet<(String, String)>,
+    /// Rounds in a row that got nowhere.
+    stuck: u32,
+}
+
+/// How many rounds in a row may get nowhere before the turn is stopped. This
+/// holds even when tool rounds aren't limited.
+const MAX_STUCK_ROUNDS: u32 = 5;
+
+impl Turn {
+    fn new(run: u64, phase: Phase) -> Self {
+        Self {
+            run,
+            assistant: 0,
+            phase,
+            rounds: 0,
+            progress: None,
+            retried: false,
+            compacted: false,
+            seen: HashSet::new(),
+            stuck: 0,
+        }
+    }
 }
 
 enum Phase {
@@ -142,7 +175,7 @@ pub struct App {
     client: Client,
     screen: Screen,
     sessions: Vec<Session>,
-    /// Parsed markdown for each message of each opened chat, kept in step
+    /// Parsed markdown for each message of each opened session, kept in step
     /// with `Session::messages`.
     rendered: HashMap<Uuid, Vec<Rendered>>,
     /// Attachments for the next message sent from either composer.
@@ -150,7 +183,7 @@ pub struct App {
     models: Models,
     selected_model: Option<String>,
     new_prompt: text_editor::Content,
-    chat_input: text_editor::Content,
+    reply_input: text_editor::Content,
     address_draft: String,
     search_draft: String,
     search: search::Client,
@@ -159,15 +192,18 @@ pub struct App {
     limit_rounds_draft: bool,
     round_limit_draft: String,
     show_license: bool,
-    /// What the search server said last time it was checked from Settings.
+    /// What the Sift server said last time it was checked from Settings.
     search_status: Option<Result<String, String>>,
-    turn: Option<Turn>,
-    show_chat_settings: bool,
+    /// The sessions that are busy answering.
+    turns: HashMap<Uuid, Turn>,
+    last_run: u64,
+    projects: projects::State,
+    show_session_settings: bool,
     /// Folders picked on the new session view, granted when it starts.
     pending_folders: Vec<PathBuf>,
     /// Web access chosen on the new session view, applied when it starts.
     pending_web: bool,
-    /// Local search chosen on the new session view, applied when it starts.
+    /// Searching with Sift, chosen on the new session view, applied when it starts.
     pending_search: bool,
     /// The web address being typed after "+ > Add web page…".
     url_input: Option<String>,
@@ -175,7 +211,7 @@ pub struct App {
     fetching_url: bool,
     /// Context window of each model, in tokens, as the server reported it.
     context_lengths: HashMap<String, u32>,
-    /// The open chat's compaction summary is shown.
+    /// The open session's compaction summary is shown.
     show_summary: bool,
     error: Option<String>,
 }
@@ -202,13 +238,13 @@ pub enum Message {
     ModelSelected(String),
     NewPromptAction(text_editor::Action),
     StartSession,
-    ChatInputAction(text_editor::Action),
-    SendChat,
-    Stream(Uuid, ChatEvent),
-    StopStreaming,
-    ToolFinished(Uuid, String),
-    ApproveTool { always: bool },
-    DenyTool,
+    ReplyInputAction(text_editor::Action),
+    SendReply,
+    Stream(Uuid, u64, ReplyEvent),
+    StopStreaming(Uuid),
+    ToolFinished(Uuid, u64, String),
+    ApproveTool { id: Uuid, always: bool },
+    DenyTool(Uuid),
     AddFolderClicked(Uuid),
     FolderChosen(Uuid, Option<PathBuf>),
     RemoveFolder(Uuid, usize),
@@ -218,8 +254,8 @@ pub enum Message {
     SaveImage(Uuid, usize, usize),
     ImageSaved(Result<Option<PathBuf>, String>),
     LinkClicked(markdown::Uri),
-    ToggleChatSettings,
-    ChatModelSelected(Uuid, String),
+    ToggleSessionSettings,
+    SessionModelSelected(Uuid, String),
     DeleteSession(Uuid),
     /// The window's close button: stop running commands, then quit.
     CloseRequested,
@@ -229,7 +265,7 @@ pub enum Message {
     AddFolderFromComposer,
     NewSessionFolderChosen(Option<PathBuf>),
     RemovePendingFolder(usize),
-    CopyText(usize),
+    CopyText(Uuid, usize),
     FilesChosen(Vec<PathBuf>),
     AttachmentsLoaded(Vec<Result<Attachment, String>>),
     RemoveAttachment(usize),
@@ -238,15 +274,16 @@ pub enum Message {
     UrlSubmitted,
     UrlCancelled,
     UrlFetched(Result<web::Page, String>),
-    /// Web access for the open chat, or for the one about to start.
+    /// Web access for the open session, or for the one about to start.
     WebAccessToggled(bool),
     /// The server said how big a model's context window is.
     ContextLengthLoaded(String, Option<u32>),
-    /// Compact the chat now (from the context meter).
+    /// Compact the session now (from the context meter).
     CompactNow(Uuid),
     /// The model's summary of messages before the given index.
-    Compacted(Uuid, usize, Result<String, String>),
+    Compacted(Uuid, u64, usize, Result<String, String>),
     ToggleSummary,
+    Project(projects::Event),
 }
 
 impl App {
@@ -256,7 +293,8 @@ impl App {
 
     fn with_store(store: Store) -> (Self, Task<Message>) {
         let settings = store.load_settings();
-        let sessions = store.load_sessions();
+        let mut sessions = store.load_sessions();
+        let projects = projects::State::load(&store, &mut sessions);
         let client = Client::new(&settings.server_address);
         let app = Self {
             address_draft: settings.server_address.clone(),
@@ -278,9 +316,11 @@ impl App {
             models: Models::Loading,
             selected_model: None,
             new_prompt: text_editor::Content::new(),
-            chat_input: text_editor::Content::new(),
-            turn: None,
-            show_chat_settings: false,
+            reply_input: text_editor::Content::new(),
+            turns: HashMap::new(),
+            last_run: 0,
+            projects,
+            show_session_settings: false,
             pending_folders: Vec::new(),
             pending_web: false,
             pending_search: true,
@@ -304,8 +344,12 @@ impl App {
 
     pub fn title(&self) -> String {
         match self.screen {
-            Screen::Chat(id) => match self.session(id) {
+            Screen::Session(id) => match self.session(id) {
                 Some(s) => format!("{} - vkllm harness", s.title),
+                None => "vkllm harness".into(),
+            },
+            Screen::Project(id) => match self.project(id) {
+                Some(p) => format!("{} - vkllm harness", p.name),
                 None => "vkllm harness".into(),
             },
             _ => "vkllm harness".into(),
@@ -313,7 +357,7 @@ impl App {
     }
 
     pub fn theme(&self) -> Theme {
-        Theme::TokyoNight
+        theme::theme()
     }
 
     fn check_search(&mut self) -> Task<Message> {
@@ -340,17 +384,33 @@ impl App {
     }
 
     fn is_streaming(&self, id: Uuid) -> bool {
-        self.turn.as_ref().is_some_and(|t| t.session == id)
+        self.turns.contains_key(&id)
+    }
+
+    /// The session the main view shows: an Agent Session, or the open
+    /// project's orchestrator.
+    fn open_session(&self) -> Option<Uuid> {
+        match self.screen {
+            Screen::Session(id) => Some(id),
+            Screen::Project(id) => self.project(id).map(|p| p.orchestrator),
+            _ => None,
+        }
+    }
+
+    /// A number for the next stream or tool, newer than all before it.
+    fn next_run(&mut self) -> u64 {
+        self.last_run += 1;
+        self.last_run
     }
 
     fn save(&mut self, id: Uuid) {
         if let Some(session) = self.session(id)
             && let Err(e) = self.store.save_session(session) {
-                self.error = Some(format!("Could not save chat: {e}"));
+                self.error = Some(format!("Could not save session: {e}"));
             }
     }
 
-    /// Makes sure the markdown cache exists for a chat.
+    /// Makes sure the markdown cache exists for a session.
     fn ensure_rendered(&mut self, id: Uuid) {
         if self.rendered.contains_key(&id) {
             return;
@@ -361,30 +421,37 @@ impl App {
         }
     }
 
-    /// Adds the user's prompt, then starts the model's reply.
+    /// Sends the user's prompt with the waiting attachments.
     fn send(&mut self, id: Uuid, prompt: String) -> Task<Message> {
-        if self.turn.is_some() {
-            self.error = Some("Wait for the current reply to finish, or stop it first.".into());
+        let attachments: Vec<Attachment> = self.pending.drain(..).map(|p| p.attachment).collect();
+        self.send_message(id, SessionMessage::user(prompt, attachments))
+    }
+
+    /// Adds a message to a session, then starts the model's reply. In a project,
+    /// a session that is busy gets it before its next step.
+    fn send_message(&mut self, id: Uuid, message: SessionMessage) -> Task<Message> {
+        if self.is_streaming(id) {
+            self.queue_message(id, message);
             return Task::none();
         }
         self.ensure_rendered(id);
-        let attachments: Vec<Attachment> = self.pending.drain(..).map(|p| p.attachment).collect();
-        let user_message = ChatMessage::user(prompt, attachments);
-        self.push_message(id, user_message);
+        self.take_inbox(id);
+        self.push_message(id, message);
         self.move_to_top(id);
-        self.turn = Some(Turn {
-            session: id,
-            assistant: 0,
-            phase: Phase::Approval(0),
-            rounds: 0,
-            progress: None,
-            retried: false,
-            compacted: false,
-        });
+        self.start_turn(id)
+    }
+
+    /// Starts the model's reply to the messages already in the session.
+    fn start_turn(&mut self, id: Uuid) -> Task<Message> {
+        let run = self.next_run();
+        self.turns.insert(
+            id,
+            Turn::new(run, Phase::Approval(0)),
+        );
         self.start_round(id)
     }
 
-    fn push_message(&mut self, id: Uuid, message: ChatMessage) {
+    fn push_message(&mut self, id: Uuid, message: SessionMessage) {
         let rendered = Rendered::new(&message);
         if let Some(session) = self.session_mut(id) {
             session.messages.push(message);
@@ -395,15 +462,17 @@ impl App {
     }
 
     /// Streams one assistant reply into a new, empty message. Tools are
-    /// offered only when the chat has granted folders or web access.
+    /// offered only when the session has granted folders, web access or a project.
+    /// Messages that came in meanwhile are added first.
     fn start_round(&mut self, id: Uuid) -> Task<Message> {
+        self.take_inbox(id);
         let Some(session) = self.session(id) else {
-            self.turn = None;
+            self.turns.remove(&id);
             return Task::none();
         };
         let model = session.model.clone();
         let is_image = self.model_kind(&model) == ModelKind::Image;
-        let already_compacted = self.turn.as_ref().is_some_and(|t| t.compacted);
+        let already_compacted = self.turns.get(&id).is_some_and(|t| t.compacted);
         if !is_image
             && !already_compacted
             && let Some(length) = self.context_window(session)
@@ -413,10 +482,10 @@ impl App {
             return task;
         }
         let Some(session) = self.session(id) else {
-            self.turn = None;
+            self.turns.remove(&id);
             return Task::none();
         };
-        let stream: futures::stream::BoxStream<'static, ChatEvent> = if self.model_kind(&model) == ModelKind::Image {
+        let stream: futures::stream::BoxStream<'static, ReplyEvent> = if self.model_kind(&model) == ModelKind::Image {
             // Image models take only the latest prompt.
             let prompt = session.messages.iter().rev().find(|m| m.role == Role::User).map(|m| m.content.clone());
             let options = ImageOptions {
@@ -427,24 +496,23 @@ impl App {
             Box::pin(self.client.generate_image(model, prompt.unwrap_or_default(), options))
         } else {
             let history = context::wire_history(&session.messages, session.compaction.as_ref());
-            let abilities = Abilities {
-                folders: !session.allowed_folders.is_empty(),
-                web: session.web_access,
-                search: session.search_access,
-            };
+            let abilities = abilities(session);
             let tools = abilities.any().then(|| {
                 (
                     tools::system_prompt(&session.allowed_folders, session.web_access, session.search_access),
                     tools::definitions(abilities),
                 )
             });
-            Box::pin(self.client.chat(model, history, tools))
+            let tools = self.with_project_tools(session, tools);
+            Box::pin(self.client.stream_reply(model, history, tools))
         };
-        self.push_message(id, ChatMessage::assistant(""));
+        self.push_message(id, SessionMessage::assistant(""));
         let assistant = self.session(id).map_or(0, |s| s.messages.len() - 1);
 
-        let (task, handle) = Task::run(stream, move |event| Message::Stream(id, event)).abortable();
-        if let Some(turn) = self.turn.as_mut() {
+        let run = self.next_run();
+        let (task, handle) = Task::run(stream, move |event| Message::Stream(id, run, event)).abortable();
+        if let Some(turn) = self.turns.get_mut(&id) {
+            turn.run = run;
             turn.assistant = assistant;
             turn.phase = Phase::Streaming(handle);
             turn.compacted = false;
@@ -452,13 +520,13 @@ impl App {
         task
     }
 
-    /// Tokens the chat uses, as the context meter shows them.
+    /// Tokens the session uses, as the context meter shows them.
     fn context_used(&self, session: &Session) -> u32 {
         context::tokens_used(&session.messages, session.compaction.as_ref(), session.context_usage)
     }
 
-    /// The chat model's context window: as the server last reported it, or
-    /// as saved with the chat when the model isn't loaded now.
+    /// The text model's context window: as the server last reported it, or
+    /// as saved with the session when the model isn't loaded now.
     fn context_window(&self, session: &Session) -> Option<u32> {
         self.context_lengths.get(&session.model).copied().or(session.context_window)
     }
@@ -479,7 +547,7 @@ impl App {
         )
     }
 
-    /// Has the model summarize the chat's older messages. Returns `None`
+    /// Has the model summarize the session's older messages. Returns `None`
     /// when there is nothing to compact. With `reply`, the turn goes on to
     /// the model's reply afterwards; without, a new turn is started for the
     /// compaction alone.
@@ -493,16 +561,20 @@ impl App {
         let request = context::summary_request(&session.messages, session.compaction.as_ref(), upto, max_chars);
         let client = self.client.clone();
         let model = session.model.clone();
+        let run = self.next_run();
         let (task, handle) = Task::perform(
             async move { client.complete(&model, &request, Some(length)).await },
-            move |result| Message::Compacted(id, upto, result),
+            move |result| Message::Compacted(id, run, upto, result),
         )
         .abortable();
         let phase = Phase::Compacting { handle, reply };
-        match self.turn.as_mut() {
-            Some(turn) => turn.phase = phase,
+        match self.turns.get_mut(&id) {
+            Some(turn) => {
+                turn.phase = phase;
+                turn.run = run;
+            }
             None => {
-                self.turn = Some(Turn { session: id, assistant: 0, phase, rounds: 0, progress: None, retried: false, compacted: false })
+                self.turns.insert(id, Turn::new(run, phase));
             }
         }
         Some(task)
@@ -510,42 +582,44 @@ impl App {
 
     /// Handles the assistant's tool calls from `index` on: asks for approval,
     /// runs them, and starts the next round once all have results.
-    fn next_tool(&mut self, index: usize) -> Task<Message> {
-        let Some(turn) = self.turn.as_ref() else {
+    fn next_tool(&mut self, id: Uuid, index: usize) -> Task<Message> {
+        let Some(turn) = self.turns.get(&id) else {
             return Task::none();
         };
-        let (id, assistant, rounds) = (turn.session, turn.assistant, turn.rounds);
+        let (assistant, rounds) = (turn.assistant, turn.rounds);
         let Some(session) = self.session(id) else {
-            self.turn = None;
+            self.turns.remove(&id);
             return Task::none();
         };
         let Some(call) = session.messages.get(assistant).and_then(|m| m.tool_calls.get(index)).cloned() else {
+            if self.only_waits_for_agents(id) {
+                return self.end_turn(id, projects::Ended::Replied);
+            }
+            if let Some(error) = self.stuck(id) {
+                return self.end_turn(id, projects::Ended::Stuck(error));
+            }
             // Every call has a result: let the model continue.
             if let Some(limit) = self.settings.tool_round_limit
                 && rounds + 1 >= limit
             {
-                self.error = Some(format!(
-                    "Stopped after {limit} tool rounds. Send a message to continue, or raise the limit in Settings."
-                ));
-                self.finish_turn();
-                return Task::none();
+                return self.end_turn(id, projects::Ended::RoundLimit(limit));
             }
-            if let Some(turn) = self.turn.as_mut() {
+            if let Some(turn) = self.turns.get_mut(&id) {
                 turn.rounds += 1;
             }
             return self.start_round(id);
         };
-        let abilities = Abilities {
-                folders: !session.allowed_folders.is_empty(),
-                web: session.web_access,
-                search: session.search_access,
-            };
-        if !tools::is_offered(&call.function.name, abilities) {
+        let offered = tools::is_offered(&call.function.name, abilities(session)) || is_project_tool(session, &call);
+        if !offered {
             let name = call.function.name.clone();
-            return self.tool_done(index, format!("Error: The {name} tool isn't available in this chat."));
+            return self.tool_done(id, index, format!("Error: The {name} tool isn't available in this session."));
+        }
+        // Not worth asking the user about.
+        if let Some(error) = tools::unreadable_error(&call) {
+            return self.tool_done(id, index, error);
         }
         if call.needs_approval() && session.ask_before_running {
-            if let Some(turn) = self.turn.as_mut() {
+            if let Some(turn) = self.turns.get_mut(&id) {
                 turn.phase = Phase::Approval(index);
             }
             return Task::none();
@@ -553,15 +627,52 @@ impl App {
         self.run_tool(id, index, call)
     }
 
+    /// Looks at the round of tool calls that just ended. A round gets nowhere
+    /// when each call failed or gave the same result as before in this turn.
+    /// After too many of those in a row, returns why the turn should stop.
+    fn stuck(&mut self, id: Uuid) -> Option<String> {
+        let session = self.sessions.iter().find(|s| s.id == id)?;
+        let turn = self.turns.get_mut(&id)?;
+        let calls = &session.messages.get(turn.assistant)?.tool_calls;
+        let results = session.messages.get(turn.assistant + 1..)?;
+        let mut progress = false;
+        let mut last_error = None;
+        for (call, result) in calls.iter().zip(results) {
+            let new = turn.seen.insert((call.function.name.clone() + &call.function.arguments.to_string(), result.content.clone()));
+            let failed = result.content.starts_with("Error: ");
+            progress |= new && !failed;
+            if failed {
+                last_error = Some(projects::one_line(&result.content, 300));
+            }
+        }
+        turn.stuck = if progress { 0 } else { turn.stuck + 1 };
+        if turn.stuck < MAX_STUCK_ROUNDS {
+            return None;
+        }
+        let detail = last_error.map(|e| format!(" The last one: \"{e}\"")).unwrap_or_default();
+        Some(format!(
+            "{} was stopped: its last {MAX_STUCK_ROUNDS} rounds of tool calls all failed or repeated earlier ones.{detail}",
+            session.model
+        ))
+    }
+
     fn run_tool(&mut self, id: Uuid, index: usize, call: ToolCall) -> Task<Message> {
+        if self.session(id).is_some_and(|s| is_project_tool(s, &call)) {
+            let (output, task) = self.run_project_tool(id, &call);
+            return Task::batch([task, self.tool_done(id, index, output)]);
+        }
+        let run = self.next_run();
+        if let Some(turn) = self.turns.get_mut(&id) {
+            turn.run = run;
+        }
         if matches!(call.function.name.as_str(), "web_search" | "read_search_result") {
             let client = self.search.clone();
             let (task, handle) = Task::perform(
                 async move { tools::search(&call, &client).await },
-                move |output| Message::ToolFinished(id, output),
+                move |output| Message::ToolFinished(id, run, output),
             )
             .abortable();
-            if let Some(turn) = self.turn.as_mut() {
+            if let Some(turn) = self.turns.get_mut(&id) {
                 turn.phase = Phase::Running(index, handle, tools::Cancel::new());
             }
             return task;
@@ -573,13 +684,13 @@ impl App {
                     if allowed {
                         tools::fetch_url(&call).await
                     } else {
-                        "Error: Web access is off for this chat.".to_string()
+                        "Error: Web access is off for this session.".to_string()
                     }
                 },
-                move |output| Message::ToolFinished(id, output),
+                move |output| Message::ToolFinished(id, run, output),
             )
             .abortable();
-            if let Some(turn) = self.turn.as_mut() {
+            if let Some(turn) = self.turns.get_mut(&id) {
                 turn.phase = Phase::Running(index, handle, tools::Cancel::new());
             }
             return task;
@@ -595,38 +706,55 @@ impl App {
                 });
                 receiver.await.unwrap_or_else(|_| "Error: the tool stopped unexpectedly.".to_string())
             },
-            move |output| Message::ToolFinished(id, output),
+            move |output| Message::ToolFinished(id, run, output),
         )
         .abortable();
-        if let Some(turn) = self.turn.as_mut() {
+        if let Some(turn) = self.turns.get_mut(&id) {
             turn.phase = Phase::Running(index, handle, cancel);
         }
         task
     }
 
     /// Records a tool's output and moves on to the next call.
-    fn tool_done(&mut self, index: usize, output: String) -> Task<Message> {
-        let Some(turn) = self.turn.as_ref() else {
+    fn tool_done(&mut self, id: Uuid, index: usize, output: String) -> Task<Message> {
+        let Some(turn) = self.turns.get(&id) else {
             return Task::none();
         };
-        let (id, assistant) = (turn.session, turn.assistant);
+        let assistant = turn.assistant;
         let name = self
             .session(id)
             .and_then(|s| s.messages.get(assistant))
             .and_then(|m| m.tool_calls.get(index))
             .map(|c| c.function.name.clone())
             .unwrap_or_default();
-        self.push_message(id, ChatMessage::tool_result(name, output));
-        self.next_tool(index + 1)
+        self.push_message(id, SessionMessage::tool_result(name, output));
+        self.next_tool(id, index + 1)
+    }
+
+    /// Gemma sometimes leaves the name of its thinking channel in front of a
+    /// reply; this takes it off.
+    fn strip_thought_label(&mut self, id: Uuid) {
+        let Some(session) = self.session_mut(id).filter(|s| s.model.contains("gemma")) else {
+            return;
+        };
+        let last = session.messages.last_mut();
+        let Some(last) = last.filter(|m| m.role == Role::Assistant && m.content.starts_with("thought\n")) else {
+            return;
+        };
+        let text = tools::strip_gemma_markers(&last.content);
+        last.content = text.clone();
+        if let Some(rendered) = self.rendered.get_mut(&id).and_then(|r| r.last_mut()) {
+            rendered.markdown = markdown::Content::parse(&text);
+        }
     }
 
     /// If the model wrote tool calls as text instead of making real ones,
-    /// turn them into real calls (only when the chat has granted folders).
+    /// turn them into real calls (only when the session offers tools).
     fn recover_text_tool_calls(&mut self, id: Uuid) {
         let Some(session) = self.session_mut(id) else {
             return;
         };
-        let tools_on = !session.allowed_folders.is_empty() || session.web_access || session.search_access;
+        let tools_on = abilities(session).any() || session.project.is_some();
         let Some(last) = session.messages.last_mut() else {
             return;
         };
@@ -659,11 +787,12 @@ impl App {
         }
     }
 
-    /// The tool call waiting for the user's approval, if any.
-    fn awaiting_approval(&self) -> Option<(Uuid, usize, usize)> {
-        let turn = self.turn.as_ref()?;
+    /// The session's tool call waiting for the user's approval, if any: its
+    /// message and its place among that message's calls.
+    fn awaiting_approval(&self, id: Uuid) -> Option<(usize, usize)> {
+        let turn = self.turns.get(&id)?;
         match turn.phase {
-            Phase::Approval(index) => Some((turn.session, turn.assistant, index)),
+            Phase::Approval(index) => Some((turn.assistant, index)),
             _ => None,
         }
     }
@@ -675,10 +804,10 @@ impl App {
         }
     }
 
-    /// Ends the turn, stopping any stream or tool still going, and drops an
+    /// Ends the session's turn, stopping any stream or tool still going, and drops an
     /// assistant reply that never got text or tool calls.
-    fn finish_turn(&mut self) {
-        let Some(turn) = self.turn.take() else {
+    fn finish_turn(&mut self, id: Uuid) {
+        let Some(turn) = self.turns.remove(&id) else {
             return;
         };
         match &turn.phase {
@@ -691,7 +820,6 @@ impl App {
             Phase::Approval(_) => {}
             Phase::Compacting { handle, .. } => handle.abort(),
         }
-        let id = turn.session;
         let empty = self
             .session(id)
             .and_then(|s| s.messages.last())
@@ -714,7 +842,7 @@ impl App {
             .map(|(m, answered)| m.tool_calls.iter().skip(answered).map(|c| c.function.name.clone()).collect())
             .unwrap_or_default();
         for name in missing {
-            self.push_message(id, ChatMessage::tool_result(name, "Stopped by the user before it ran."));
+            self.push_message(id, SessionMessage::tool_result(name, "Stopped by the user before it ran."));
         }
         if let Some(session) = self.session_mut(id) {
             session.updated = chrono::Utc::now();
@@ -730,8 +858,8 @@ impl App {
             }
             Message::SessionSelected(id) => {
                 self.ensure_rendered(id);
-                self.screen = Screen::Chat(id);
-                self.chat_input = text_editor::Content::new();
+                self.screen = Screen::Session(id);
+                self.reply_input = text_editor::Content::new();
                 self.show_summary = false;
                 let model = self.session(id).map(|s| s.model.clone()).unwrap_or_default();
                 self.load_context_length(&model)
@@ -779,14 +907,9 @@ impl App {
                 Task::none()
             }
             Message::SearchAccessToggled(on) => {
-                match self.screen {
-                    Screen::Chat(id) => {
-                        if let Some(session) = self.session_mut(id) {
-                            session.search_access = on;
-                            self.save(id);
-                        }
-                    }
-                    _ => self.pending_search = on,
+                match self.open_session() {
+                    Some(id) => self.edit_access(id, |s| s.search_access = on),
+                    None => self.pending_search = on,
                 }
                 Task::none()
             }
@@ -833,7 +956,7 @@ impl App {
                 Task::batch([self.load_models(), self.check_search()])
             }
             Message::SettingsCancelled => {
-                self.screen = Screen::NewSession;
+                self.screen = self.tab_home();
                 Task::none()
             }
             Message::RefreshModels => {
@@ -853,7 +976,7 @@ impl App {
                             .is_some_and(|m| models.iter().any(|i| &i.name == m && i.kind != ModelKind::Embedding));
                         if !keep {
                             self.selected_model =
-                                models.iter().find(|m| m.kind == ModelKind::Chat).map(|m| m.name.clone());
+                                models.iter().find(|m| m.kind == ModelKind::Text).map(|m| m.name.clone());
                         }
                         self.models = Models::Loaded(models);
                     }
@@ -875,7 +998,7 @@ impl App {
                     self.error = Some("Pick a model first.".into());
                     return Task::none();
                 };
-                if (prompt.is_empty() && self.pending.is_empty()) || self.turn.is_some() {
+                if prompt.is_empty() && self.pending.is_empty() {
                     return Task::none();
                 }
                 let title_source = if prompt.is_empty() { self.pending[0].attachment.name().to_string() } else { prompt.clone() };
@@ -887,37 +1010,36 @@ impl App {
                 self.sessions.insert(0, session);
                 self.rendered.insert(id, Vec::new());
                 self.new_prompt = text_editor::Content::new();
-                self.screen = Screen::Chat(id);
+                self.screen = Screen::Session(id);
                 self.show_summary = false;
                 let model = self.session(id).map(|s| s.model.clone()).unwrap_or_default();
                 let length = self.load_context_length(&model);
                 Task::batch([self.send(id, prompt), length])
             }
-            Message::ChatInputAction(action) => {
-                self.chat_input.perform(action);
+            Message::ReplyInputAction(action) => {
+                self.reply_input.perform(action);
                 Task::none()
             }
-            Message::SendChat => {
-                let Screen::Chat(id) = self.screen else {
+            Message::SendReply => {
+                let Some(id) = self.open_session() else {
                     return Task::none();
                 };
-                let prompt = self.chat_input.text().trim().to_string();
-                if (prompt.is_empty() && self.pending.is_empty()) || self.turn.is_some() {
+                let prompt = self.reply_input.text().trim().to_string();
+                if (prompt.is_empty() && self.pending.is_empty()) || !self.can_message(id) {
                     return Task::none();
                 }
-                self.chat_input = text_editor::Content::new();
+                self.reply_input = text_editor::Content::new();
+                self.resume_project(id);
                 self.send(id, prompt)
             }
-            Message::Stream(id, event) => {
-                let streaming = self
-                    .turn
-                    .as_ref()
-                    .is_some_and(|t| t.session == id && matches!(t.phase, Phase::Streaming(_)));
+            Message::Stream(id, run, event) => {
+                let streaming =
+                    self.turns.get(&id).is_some_and(|t| t.run == run && matches!(t.phase, Phase::Streaming(_)));
                 if !streaming {
                     return Task::none();
                 }
                 match event {
-                    ChatEvent::Delta(delta) => {
+                    ReplyEvent::Delta(delta) => {
                         if let Some(last) = self.session_mut(id).and_then(|s| s.messages.last_mut()) {
                             last.content.push_str(&delta);
                         }
@@ -926,13 +1048,13 @@ impl App {
                         }
                         Task::none()
                     }
-                    ChatEvent::ImageProgress { completed, total } => {
-                        if let Some(turn) = self.turn.as_mut() {
+                    ReplyEvent::ImageProgress { completed, total } => {
+                        if let Some(turn) = self.turns.get_mut(&id) {
                             turn.progress = Some((completed, total));
                         }
                         Task::none()
                     }
-                    ChatEvent::Image(data) => {
+                    ReplyEvent::Image(data) => {
                         let attachment = Attachment::Image { name: "generated.png".into(), data };
                         let handle = attach::image_handle(&attachment);
                         if let Some(last) = self.session_mut(id).and_then(|s| s.messages.last_mut()) {
@@ -943,21 +1065,22 @@ impl App {
                         }
                         Task::none()
                     }
-                    ChatEvent::ToolCalls(calls) => {
+                    ReplyEvent::ToolCalls(calls) => {
                         if let Some(last) = self.session_mut(id).and_then(|s| s.messages.last_mut()) {
                             last.tool_calls.extend(calls);
                         }
                         Task::none()
                     }
-                    ChatEvent::Usage { prompt, reply } => {
+                    ReplyEvent::Usage { prompt, reply } => {
                         if let Some(session) = self.session_mut(id) {
                             let messages = session.messages.len();
                             session.context_usage = Some(context::Usage { tokens: prompt + reply, messages });
                         }
                         Task::none()
                     }
-                    ChatEvent::Done => {
+                    ReplyEvent::Done => {
                         self.recover_text_tool_calls(id);
+                        self.strip_thought_label(id);
                         self.save(id);
                         // The window the loaded model really got.
                         let model = self.session(id).map(|s| s.model.clone()).unwrap_or_default();
@@ -967,7 +1090,7 @@ impl App {
                             .and_then(|s| s.messages.last())
                             .is_some_and(|m| !m.tool_calls.is_empty());
                         if has_calls {
-                            return Task::batch([self.next_tool(0), length]);
+                            return Task::batch([self.next_tool(id, 0), length]);
                         }
                         // Some models (nemotron) sometimes end their reply
                         // to a tool result without a word. Ask once more,
@@ -980,7 +1103,7 @@ impl App {
                             (empty, n >= 2 && s.messages[n - 2].role == Role::Tool)
                         });
                         if empty && after_tool {
-                            let retried = self.turn.as_ref().is_some_and(|t| t.retried);
+                            let retried = self.turns.get(&id).is_some_and(|t| t.retried);
                             if !retried {
                                 if let Some(session) = self.session_mut(id) {
                                     session.messages.pop();
@@ -988,22 +1111,18 @@ impl App {
                                 if let Some(rendered) = self.rendered.get_mut(&id) {
                                     rendered.pop();
                                 }
-                                if let Some(turn) = self.turn.as_mut() {
+                                if let Some(turn) = self.turns.get_mut(&id) {
                                     turn.retried = true;
                                 }
                                 return Task::batch([self.start_round(id), length]);
                             }
-                            self.error = Some(
-                                "The model stopped without replying to the tool result. Send a message (like \"continue\") to go on.".into(),
-                            );
+                            let error = "The model stopped without replying to the tool result. Send a message (like \"continue\") to go on.";
+                            return Task::batch([self.end_turn(id, projects::Ended::Failed(error.into())), length]);
                         }
-                        self.finish_turn();
-                        length
+                        Task::batch([self.end_turn(id, projects::Ended::Replied), length])
                     }
-                    ChatEvent::Error(e) => {
-                        self.error = Some(e);
-                        self.finish_turn();
-                        Task::none()
+                    ReplyEvent::Error(e) => {
+                        self.end_turn(id, projects::Ended::Failed(e))
                     }
                 }
             }
@@ -1027,7 +1146,7 @@ impl App {
                 Task::none()
             }
             Message::CompactNow(id) => {
-                if self.turn.is_some() {
+                if self.is_streaming(id) {
                     return Task::none();
                 }
                 match self.start_compaction(id, false) {
@@ -1038,9 +1157,9 @@ impl App {
                     }
                 }
             }
-            Message::Compacted(id, upto, result) => {
-                let reply = match self.turn.as_ref() {
-                    Some(Turn { session, phase: Phase::Compacting { reply, .. }, .. }) if *session == id => *reply,
+            Message::Compacted(id, run, upto, result) => {
+                let reply = match self.turns.get(&id) {
+                    Some(Turn { run: current, phase: Phase::Compacting { reply, .. }, .. }) if *current == run => *reply,
                     _ => return Task::none(),
                 };
                 match result.map(|r| context::clean_summary(&r)) {
@@ -1051,55 +1170,51 @@ impl App {
                         }
                         self.save(id);
                     }
-                    Ok(_) => self.error = Some("The model returned an empty summary, so the chat wasn't compacted.".into()),
-                    Err(e) => self.error = Some(format!("Couldn't compact the chat: {e}")),
+                    Ok(_) => self.error = Some("The model returned an empty summary, so the session wasn't compacted.".into()),
+                    Err(e) => self.error = Some(format!("Couldn't compact the session: {e}")),
                 }
                 if reply {
-                    if let Some(turn) = self.turn.as_mut() {
+                    if let Some(turn) = self.turns.get_mut(&id) {
                         turn.compacted = true;
                     }
                     self.start_round(id)
                 } else {
-                    self.finish_turn();
-                    Task::none()
+                    self.end_turn(id, projects::Ended::Compacted)
                 }
             }
             Message::ToggleSummary => {
                 self.show_summary = !self.show_summary;
                 Task::none()
             }
-            Message::StopStreaming => {
-                self.finish_turn();
-                Task::none()
-            }
-            Message::ToolFinished(id, output) => match self.turn.as_ref().map(|t| (t.session, &t.phase)) {
-                Some((session, Phase::Running(index, _, _))) if session == id => {
+            Message::StopStreaming(id) => self.end_turn(id, projects::Ended::StoppedByUser),
+            Message::ToolFinished(id, run, output) => match self.turns.get(&id) {
+                Some(Turn { run: current, phase: Phase::Running(index, _, _), .. }) if *current == run => {
                     let index = *index;
-                    self.tool_done(index, output)
+                    self.tool_done(id, index, output)
                 }
                 _ => Task::none(),
             },
-            Message::ApproveTool { always } => {
-                let Some((id, assistant, index)) = self.awaiting_approval() else {
+            Message::ApproveTool { id, always } => {
+                let Some((assistant, index)) = self.awaiting_approval(id) else {
                     return Task::none();
                 };
                 if always {
-                    if let Some(session) = self.session_mut(id) {
-                        session.ask_before_running = false;
+                    self.edit_access(id, |s| s.ask_before_running = false);
+                    if self.session(id).is_some_and(|s| s.project.is_some()) {
+                        return self.run_waiting_tools(id);
                     }
-                    self.save(id);
                 }
                 let call = self.session(id).and_then(|s| s.messages.get(assistant)).and_then(|m| m.tool_calls.get(index)).cloned();
                 match call {
                     Some(call) => self.run_tool(id, index, call),
-                    None => self.next_tool(index + 1),
+                    None => self.next_tool(id, index + 1),
                 }
             }
-            Message::DenyTool => {
-                let Some((_, _, index)) = self.awaiting_approval() else {
+            Message::DenyTool(id) => {
+                let Some((_, index)) = self.awaiting_approval(id) else {
                     return Task::none();
                 };
-                self.tool_done(index, "The user declined this request. Do not retry it; ask the user what to do instead.".into())
+                self.tool_done(id, index, "The user declined this request. Do not retry it; ask the user what to do instead.".into())
             }
             Message::AddFolderClicked(id) => Task::perform(
                 async {
@@ -1113,22 +1228,20 @@ impl App {
             ),
             Message::FolderChosen(id, Some(folder)) => {
                 let folder = std::fs::canonicalize(&folder).unwrap_or(folder);
-                if let Some(session) = self.session_mut(id)
-                    && !session.allowed_folders.contains(&folder)
-                {
-                    session.allowed_folders.push(folder);
-                }
-                self.save(id);
+                self.edit_access(id, |s| {
+                    if !s.allowed_folders.contains(&folder) {
+                        s.allowed_folders.push(folder);
+                    }
+                });
                 Task::none()
             }
             Message::FolderChosen(_, None) => Task::none(),
             Message::RemoveFolder(id, index) => {
-                if let Some(session) = self.session_mut(id)
-                    && index < session.allowed_folders.len()
-                {
-                    session.allowed_folders.remove(index);
-                }
-                self.save(id);
+                self.edit_access(id, |s| {
+                    if index < s.allowed_folders.len() {
+                        s.allowed_folders.remove(index);
+                    }
+                });
                 Task::none()
             }
             Message::ImageSizeSelected(id, size) => {
@@ -1165,10 +1278,7 @@ impl App {
             }
             Message::ImageSaved(Ok(_)) => Task::none(),
             Message::AskBeforeRunning(id, ask) => {
-                if let Some(session) = self.session_mut(id) {
-                    session.ask_before_running = ask;
-                }
-                self.save(id);
+                self.edit_access(id, |s| s.ask_before_running = ask);
                 Task::none()
             }
             Message::LinkClicked(uri) => {
@@ -1176,12 +1286,16 @@ impl App {
                 // now copy the link so the user can paste it.
                 iced::clipboard::write(uri)
             }
-            Message::ToggleChatSettings => {
-                self.show_chat_settings = !self.show_chat_settings;
+            Message::ToggleSessionSettings => {
+                self.show_session_settings = !self.show_session_settings;
                 Task::none()
             }
-            Message::ChatModelSelected(id, model) => {
+            Message::SessionModelSelected(id, model) => {
                 let length = self.load_context_length(&model);
+                if let Some(link) = self.session(id).and_then(|s| s.project) {
+                    self.set_orchestrator_model(link.project, model);
+                    return length;
+                }
                 if let Some(session) = self.session_mut(id) {
                     session.model = model;
                     session.context_window = None;
@@ -1190,11 +1304,10 @@ impl App {
                 length
             }
             Message::DeleteSession(id) => {
-                if self.is_streaming(id) {
-                    self.finish_turn();
-                }
-                if let Err(e) = self.store.delete_session(id) {
-                    self.error = Some(format!("Could not delete chat: {e}"));
+                self.finish_turn(id);
+                let deleted = self.session(id).map_or(Ok(()), |s| self.store.delete_session(s));
+                if let Err(e) = deleted {
+                    self.error = Some(format!("Could not delete session: {e}"));
                     return Task::none();
                 }
                 self.sessions.retain(|s| s.id != id);
@@ -1203,7 +1316,7 @@ impl App {
                 Task::none()
             }
             Message::CloseRequested => {
-                self.finish_turn();
+                self.stop_all_turns();
                 tools::stop_all_commands(std::time::Duration::from_secs(5));
                 iced::exit()
             }
@@ -1224,9 +1337,9 @@ impl App {
                         .await
                         .map(|f| f.path().to_path_buf())
                 };
-                match self.screen {
-                    Screen::Chat(id) => Task::perform(pick, move |folder| Message::FolderChosen(id, folder)),
-                    _ => Task::perform(pick, Message::NewSessionFolderChosen),
+                match self.open_session() {
+                    Some(id) => Task::perform(pick, move |folder| Message::FolderChosen(id, folder)),
+                    None => Task::perform(pick, Message::NewSessionFolderChosen),
                 }
             }
             Message::NewSessionFolderChosen(Some(folder)) => {
@@ -1243,11 +1356,8 @@ impl App {
                 }
                 Task::none()
             }
-            Message::CopyText(index) => {
-                let content = match self.screen {
-                    Screen::Chat(id) => self.session(id).and_then(|s| s.messages.get(index)).map(|m| m.content.clone()),
-                    _ => None,
-                };
+            Message::CopyText(id, index) => {
+                let content = self.session(id).and_then(|s| s.messages.get(index)).map(|m| m.content.clone());
                 content.map_or_else(Task::none, iced::clipboard::write)
             }
             Message::FilesChosen(paths) => {
@@ -1301,7 +1411,7 @@ impl App {
                 }
                 self.fetching_url = true;
                 // The user asked for this page, so it's fetched whatever the
-                // chat's web access setting (that only covers the model).
+                // session's web access setting (that only covers the model).
                 Task::perform(async move { web::fetch(&input, web::Requester::User).await }, Message::UrlFetched)
             }
             Message::UrlFetched(result) => {
@@ -1317,15 +1427,11 @@ impl App {
                 }
                 Task::none()
             }
+            Message::Project(event) => self.update_project(event),
             Message::WebAccessToggled(on) => {
-                match self.screen {
-                    Screen::Chat(id) => {
-                        if let Some(session) = self.session_mut(id) {
-                            session.web_access = on;
-                            self.save(id);
-                        }
-                    }
-                    _ => self.pending_web = on,
+                match self.open_session() {
+                    Some(id) => self.edit_access(id, |s| s.web_access = on),
+                    None => self.pending_web = on,
                 }
                 Task::none()
             }
@@ -1333,12 +1439,12 @@ impl App {
     }
 
     /// Files dropped on the window become attachments, unless the settings
-    /// screen is open.
+    /// or new project screen is open.
     pub fn subscription(&self) -> Subscription<Message> {
         // Closing the window first stops any running command (see
         // `exit_on_close_request(false)` in main.rs).
         let close = window::close_requests().map(|_| Message::CloseRequested);
-        if self.screen == Screen::Settings {
+        if matches!(self.screen, Screen::Settings | Screen::NewProject) {
             return close;
         }
         let drops = event::listen_with(|event, _status, _window| match event {
@@ -1351,8 +1457,10 @@ impl App {
     pub fn view(&self) -> Element<'_, Message> {
         let main: Element<'_, Message> = match self.screen {
             Screen::NewSession => self.view_new_session(),
-            Screen::Chat(id) => self.view_chat(id),
+            Screen::Session(id) => self.view_session(id),
             Screen::Settings => self.view_settings(),
+            Screen::NewProject => self.view_new_project(),
+            Screen::Project(id) => self.view_project(id),
         };
 
         let mut main_column = column![].height(Fill);
@@ -1361,7 +1469,11 @@ impl App {
                 container(
                     row![
                         text(error).width(Fill),
-                        button(text("Dismiss").size(13)).style(button::text).on_press(Message::DismissError),
+                        button(text("Dismiss").size(13))
+                            .style(|t: &Theme, status| {
+                                theme::button_on_fill(t.extended_palette().danger.base.text)(t, status)
+                            })
+                            .on_press(Message::DismissError),
                     ]
                     .align_y(Alignment::Center)
                     .spacing(10),
@@ -1374,43 +1486,25 @@ impl App {
         main_column = main_column.push(main);
 
         let mut layout = row![self.view_sidebar(), rule::vertical(1), main_column];
-        if let Screen::Chat(id) = self.screen
-            && self.show_chat_settings {
-                layout = layout.push(rule::vertical(1)).push(self.view_chat_settings(id));
+        if let Screen::Session(id) = self.screen
+            && self.show_session_settings {
+                layout = layout.push(rule::vertical(1)).push(self.view_session_settings(id));
             }
+        if let Some(pane) = self.view_project_pane() {
+            layout = layout.push(rule::vertical(1)).push(pane);
+        }
         layout.height(Fill).into()
     }
 
     fn view_sidebar(&self) -> Element<'_, Message> {
-        let new_style = if self.screen == Screen::NewSession { button::primary } else { button::secondary };
-        let mut list = column![
-            button(text("New Session +").width(Fill))
-                .style(new_style)
-                .width(Fill)
-                .padding([8, 12])
-                .on_press(Message::NewSessionClicked)
-        ]
-        .spacing(4);
-
-        for session in &self.sessions {
-            let selected = self.screen == Screen::Chat(session.id);
-            let label = if self.is_streaming(session.id) {
-                format!("{} …", session.title)
-            } else {
-                session.title.clone()
-            };
-            list = list.push(
-                button(text(label).size(14).width(Fill))
-                    .style(if selected { button::primary } else { button::text })
-                    .width(Fill)
-                    .padding([6, 12])
-                    .on_press(Message::SessionSelected(session.id)),
-            );
-        }
-
+        let list = match self.projects.tab {
+            projects::Tab::Agents => self.view_session_list(),
+            projects::Tab::Projects => self.view_project_list(),
+        };
         let settings_style = if self.screen == Screen::Settings { button::primary } else { button::text };
         container(
             column![
+                self.view_tabs(),
                 scrollable(list).height(Fill),
                 rule::horizontal(1),
                 button(text("Settings").width(Fill))
@@ -1428,6 +1522,36 @@ impl App {
         .into()
     }
 
+    /// "New Session +" and the saved Agent Sessions.
+    fn view_session_list(&self) -> Element<'_, Message> {
+        let new_style = if self.screen == Screen::NewSession { button::primary } else { button::secondary };
+        let mut list = column![
+            button(text("New Session +").width(Fill))
+                .style(new_style)
+                .width(Fill)
+                .padding([8, 12])
+                .on_press(Message::NewSessionClicked)
+        ]
+        .spacing(4);
+
+        for session in self.sessions.iter().filter(|s| s.project.is_none()) {
+            let selected = self.screen == Screen::Session(session.id);
+            let label = if self.is_streaming(session.id) {
+                format!("{} …", session.title)
+            } else {
+                session.title.clone()
+            };
+            list = list.push(
+                button(text(label).size(14).width(Fill))
+                    .style(if selected { button::primary } else { button::text })
+                    .width(Fill)
+                    .padding([6, 12])
+                    .on_press(Message::SessionSelected(session.id)),
+            );
+        }
+        list.into()
+    }
+
     fn model_picker(&self) -> Element<'_, Message> {
         match &self.models {
             Models::Loading => text("Loading models…").into(),
@@ -1442,7 +1566,7 @@ impl App {
             .spacing(8)
             .into(),
             Models::Loaded(models) if !models.iter().any(|m| m.kind != ModelKind::Embedding) => {
-                text("The server has no chat or image models installed.").style(text::danger).into()
+                text("The server has no text or image models installed.").style(text::danger).into()
             }
             Models::Loaded(_) => row![
                 pick_list(self.selectable_models(), self.model_info(self.selected_model.as_deref()), |m| {
@@ -1457,14 +1581,14 @@ impl App {
         }
     }
 
-    /// Chat models first, then image models. Embedding models can't do
+    /// Text models first, then image models. Embedding models can't do
     /// either, so they're left out.
     fn selectable_models(&self) -> Vec<ModelInfo> {
         let Models::Loaded(models) = &self.models else {
             return Vec::new();
         };
         let of = |kind| models.iter().filter(move |m: &&ModelInfo| m.kind == kind).cloned();
-        of(ModelKind::Chat).chain(of(ModelKind::Image)).collect()
+        of(ModelKind::Text).chain(of(ModelKind::Image)).collect()
     }
 
     fn model_info(&self, name: Option<&str>) -> Option<ModelInfo> {
@@ -1473,11 +1597,11 @@ impl App {
             Models::Loaded(models) => models.iter().find(|m| m.name == name).cloned(),
             _ => None,
         }
-        .or_else(|| Some(ModelInfo { name: name.to_string(), kind: ModelKind::Chat }))
+        .or_else(|| Some(ModelInfo { name: name.to_string(), kind: ModelKind::Text }))
     }
 
     fn model_kind(&self, name: &str) -> ModelKind {
-        self.model_info(Some(name)).map_or(ModelKind::Chat, |m| m.kind)
+        self.model_info(Some(name)).map_or(ModelKind::Text, |m| m.kind)
     }
 
     /// Thumbnails and file names waiting to be sent, each with a remove button.
@@ -1513,10 +1637,10 @@ impl App {
     }
 
     /// The "+" button. Its menu (attach files, or grant a folder to this
-    /// chat or the one about to start) draws on top of the other widgets.
+    /// session or the one about to start) draws on top of the other widgets.
     fn attach_button(&self) -> Element<'_, Message> {
         let plus = || button(text("+").size(20)).style(button::secondary).padding([8, 16]);
-        if self.turn.is_some() {
+        if self.open_session().is_some_and(|id| !self.can_message(id)) {
             return plus().into();
         }
         let entry = |label, message| {
@@ -1527,27 +1651,28 @@ impl App {
                     .on_press(message),
             )
         };
-        let (web_on, search_on) = match self.screen {
-            Screen::Chat(id) => self.session(id).map_or((false, false), |s| (s.web_access, s.search_access)),
-            _ => (self.pending_web, self.pending_search),
+        let open = self.open_session().and_then(|id| self.session(id));
+        let (web_on, search_on) = match open {
+            Some(s) => (s.web_access, s.search_access),
+            None => (self.pending_web, self.pending_search),
         };
         let mut items = vec![
             entry("Attach files…", Message::AttachClicked),
             entry("Add folder…", Message::AddFolderFromComposer),
             entry("Add web page…", Message::AddWebPageClicked),
         ];
-        // Image models can't use tools, so the switch only shows for chat
+        // Image models can't use tools, so the switch only shows for text
         // models.
-        let image_model = match self.screen {
-            Screen::Chat(id) => self.session(id).is_some_and(|s| self.model_kind(&s.model) == ModelKind::Image),
-            _ => self.selected_model.as_deref().is_some_and(|m| self.model_kind(m) == ModelKind::Image),
+        let image_model = match open {
+            Some(s) => self.model_kind(&s.model) == ModelKind::Image,
+            None => self.selected_model.as_deref().is_some_and(|m| self.model_kind(m) == ModelKind::Image),
         };
         if !image_model {
             items.push(
                 Item::new(
                     container(
                         checkbox(search_on)
-                            .label("Let the model search your index")
+                            .label("Let the model search with Sift")
                             .on_toggle(Message::SearchAccessToggled)
                             .text_size(14),
                     )
@@ -1595,7 +1720,7 @@ impl App {
         Some(row![input, add, cancel].spacing(8).align_y(Alignment::Center).into())
     }
 
-    /// Folders that will be granted to the chat about to start.
+    /// Folders that will be granted to the session about to start.
     fn view_pending_folders(&self) -> Option<Element<'_, Message>> {
         if self.pending_folders.is_empty() {
             return None;
@@ -1622,10 +1747,10 @@ impl App {
 
     fn view_new_session(&self) -> Element<'_, Message> {
         let has_input = !self.new_prompt.text().trim().is_empty() || !self.pending.is_empty();
-        let can_send = has_input && self.selected_model.is_some() && self.turn.is_none();
+        let can_send = has_input && self.selected_model.is_some();
         let content = column![
             text(greeting()).size(34),
-            text("Pick a model and ask anything to start a new session.").style(text::secondary),
+            text("Pick a model and write a prompt to start a new Agent Session.").style(text::secondary),
             self.model_picker(),
         ]
         .push(self.view_pending_folders())
@@ -1651,16 +1776,72 @@ impl App {
         container(content).center(Fill).padding(24).into()
     }
 
-    fn view_chat(&self, id: Uuid) -> Element<'_, Message> {
+    fn view_session(&self, id: Uuid) -> Element<'_, Message> {
         let Some(session) = self.session(id) else {
-            return container(text("This chat no longer exists.")).center(Fill).into();
+            return container(text("This session no longer exists.")).center(Fill).into();
         };
+        let streaming = self.is_streaming(id);
+        let messages = self.view_messages(id, session);
+        let project = session.project.and_then(|l| self.project(l.project));
+
+        let header = row![
+            text(project.map_or(&session.title, |p| &p.name)).size(18).width(Fill),
+            text(&session.model).size(13).style(text::secondary),
+            match project {
+                Some(project) => self.pane_toggle(project),
+                None => button(text(if self.show_session_settings { "Hide settings" } else { "Session settings" }).size(13))
+                    .style(button::secondary)
+                    .on_press(Message::ToggleSessionSettings)
+                    .into(),
+            },
+        ]
+        .spacing(12)
+        .align_y(Alignment::Center)
+        .padding([10, 16]);
+
+        let can_send = (!self.reply_input.text().trim().is_empty() || !self.pending.is_empty()) && self.can_message(id);
+        // An orchestrator that is busy can still be written to.
+        let stop = streaming.then(|| {
+            button(text("Stop")).style(button::danger).padding([12, 20]).on_press(Message::StopStreaming(id))
+        });
+        let send = (!streaming || project.is_some())
+            .then(|| button(text("Send")).padding([12, 20]).on_press_maybe(can_send.then_some(Message::SendReply)));
+        let input = row![
+            self.attach_button(),
+            composer("Reply…", &self.reply_input, Message::ReplyInputAction, can_send.then_some(Message::SendReply)),
+            row![].push(self.context_meter(session)).push(stop).push(send).spacing(8).align_y(Alignment::Center),
+        ]
+        .spacing(8)
+        .align_y(Alignment::End);
+
+        column![
+            header,
+            rule::horizontal(1),
+            scrollable(selectable::area(id, container(messages).center_x(Fill))).anchor_bottom().height(Fill).width(Fill),
+            container(
+                container(
+                    column![]
+                        .push(project.and_then(|p| self.view_project_notices(p)))
+                        .push(self.view_url_input())
+                        .push(self.view_pending())
+                        .push(input).spacing(8),
+                )
+                .max_width(CONTENT_MAX_WIDTH)
+            )
+            .center_x(Fill)
+            .padding(16),
+        ]
+        .into()
+    }
+
+    /// The session's messages, with cards for its tool calls.
+    fn view_messages<'a>(&'a self, id: Uuid, session: &'a Session) -> Element<'a, Message> {
         let rendered = self.rendered.get(&id);
         let streaming = self.is_streaming(id);
-        let theme = self.theme();
-        let approval = self.awaiting_approval().filter(|(s, _, _)| *s == id);
-        let running = self.turn.as_ref().and_then(|t| match t.phase {
-            Phase::Running(index, _, _) if t.session == id => Some((t.assistant, index)),
+        let markdown_settings = theme::markdown_settings(&self.theme());
+        let approval = self.awaiting_approval(id);
+        let running = self.turns.get(&id).and_then(|t| match t.phase {
+            Phase::Running(index, _, _) => Some((t.assistant, index)),
             _ => None,
         });
 
@@ -1671,6 +1852,10 @@ impl App {
                 messages = messages.push(self.compaction_note(compaction));
             }
             let body: Element<'_, Message> = match message.role {
+                Role::User if message.from.is_some() => match rendered.and_then(|r| r.get(i)) {
+                    Some(r) => selectable::markdown(r.markdown.items(), markdown_settings).map(Message::LinkClicked),
+                    None => selectable::plain(&message.content).into(),
+                },
                 Role::User => {
                     let images = rendered.and_then(|r| r.get(i)).map(|r| r.images.as_slice()).unwrap_or_default();
                     let files = message.attachments.iter().filter(|a| matches!(a, Attachment::File { .. }));
@@ -1694,7 +1879,7 @@ impl App {
                     let mut body = column![].spacing(10);
                     match rendered.and_then(|r| r.get(i)) {
                         Some(r) if !message.content.is_empty() => {
-                            body = body.push(selectable::markdown(r.markdown.items(), &theme).map(Message::LinkClicked));
+                            body = body.push(selectable::markdown(r.markdown.items(), markdown_settings).map(Message::LinkClicked));
                         }
                         _ if message.tool_calls.is_empty()
                             && streaming
@@ -1724,20 +1909,24 @@ impl App {
                         && message.attachments.is_empty()
                         && self.model_kind(&session.model) == ModelKind::Image;
                     if generating {
-                        let status = match self.turn.as_ref().and_then(|t| t.progress) {
+                        let status = match self.turns.get(&id).and_then(|t| t.progress) {
                             Some((done, total)) => format!("Generating image… step {done} of {total}"),
                             None => "Generating image… (the first image can take a minute while the model loads)".into(),
                         };
                         body = body.push(text(status).style(text::secondary));
                     }
                     for (k, call) in message.tool_calls.iter().enumerate() {
-                        let waiting = approval.is_some_and(|(_, a, n)| a == i && n == k);
+                        let waiting = approval == Some((i, k));
                         let is_running = running == Some((i, k));
-                        body = body.push(tool_call_card(call, waiting, is_running));
+                        body = body.push(tool_call_card(id, call, waiting, is_running, session.project.is_some()));
                     }
                     body.into()
                 }
             };
+            if let Some(from) = &message.from {
+                messages = messages.push(projects::sent_message(from, body));
+                continue;
+            }
             let bubble = match message.role {
                 Role::User => container(body).padding([10, 14]).style(container::primary).max_width(640),
                 _ => container(body).padding([4, 0]).width(Fill),
@@ -1750,7 +1939,7 @@ impl App {
                 _ => None,
             };
             let copy = copy.map(|label| {
-                button(text(label).size(12)).style(button::text).padding([2, 6]).on_press(Message::CopyText(i))
+                button(text(label).size(12)).style(button::text).padding([2, 6]).on_press(Message::CopyText(id, i))
             });
             messages = messages.push(match message.role {
                 Role::User => Element::from(container(bubble).align_right(Fill)),
@@ -1758,67 +1947,26 @@ impl App {
             });
         }
 
-        let compacting = self
-            .turn
-            .as_ref()
-            .is_some_and(|t| t.session == id && matches!(t.phase, Phase::Compacting { .. }));
+        let compacting = self.turns.get(&id).is_some_and(|t| matches!(t.phase, Phase::Compacting { .. }));
         if compacting {
             messages = messages.push(
-                text("Compacting the chat: the model is summarizing older messages to free up context…")
+                text("Compacting the session: the model is summarizing older messages to free up context…")
                     .style(text::secondary),
             );
         }
 
-        let header = row![
-            text(&session.title).size(18).width(Fill),
-            text(&session.model).size(13).style(text::secondary),
-            button(text(if self.show_chat_settings { "Hide settings" } else { "Chat settings" }).size(13))
-                .style(button::secondary)
-                .on_press(Message::ToggleChatSettings),
-        ]
-        .spacing(12)
-        .align_y(Alignment::Center)
-        .padding([10, 16]);
-
-        let can_send = (!self.chat_input.text().trim().is_empty() || !self.pending.is_empty()) && self.turn.is_none();
-        let action = if streaming {
-            button(text("Stop")).style(button::danger).padding([12, 20]).on_press(Message::StopStreaming)
-        } else {
-            button(text("Send")).padding([12, 20]).on_press_maybe(can_send.then_some(Message::SendChat))
-        };
-        let input = row![
-            self.attach_button(),
-            composer("Reply…", &self.chat_input, Message::ChatInputAction, can_send.then_some(Message::SendChat)),
-            row![].push(self.context_meter(session)).push(action).spacing(8).align_y(Alignment::Center),
-        ]
-        .spacing(8)
-        .align_y(Alignment::End);
-
-        column![
-            header,
-            rule::horizontal(1),
-            scrollable(selectable::area(id, container(messages).center_x(Fill))).anchor_bottom().height(Fill).width(Fill),
-            container(
-                container(
-                    column![].push(self.view_url_input()).push(self.view_pending()).push(input).spacing(8),
-                )
-                .max_width(CONTENT_MAX_WIDTH)
-            )
-            .center_x(Fill)
-            .padding(16),
-        ]
-        .into()
+        messages.into()
     }
 
-    /// How much of the model's context window the chat uses, shown between
-    /// the reply box and Send. Clicking it compacts the chat.
+    /// How much of the model's context window the session uses, shown between
+    /// the reply box and Send. Clicking it compacts the session.
     fn context_meter(&self, session: &Session) -> Option<Element<'_, Message>> {
         if self.model_kind(&session.model) == ModelKind::Image {
             return None;
         }
         let used = self.context_used(session);
         let length = self.context_window(session);
-        let can_compact = self.turn.is_none()
+        let can_compact = !self.is_streaming(session.id)
             && length.is_some_and(|l| context::plan(&session.messages, session.compaction.as_ref(), l).is_some());
         let (meter, help): (Element<'_, Message>, String) = match length {
             Some(length) => {
@@ -1837,7 +1985,7 @@ impl App {
                 .spacing(3)
                 .align_x(Alignment::Center);
                 let mut help = format!(
-                    "Context: about {} of {} tokens ({:.0}%).\nThe chat is compacted automatically at {:.0}%: \
+                    "Context: about {} of {} tokens ({:.0}%).\nThe session is compacted automatically at {:.0}%: \
                      older messages are summarized and the original request is kept word for word.",
                     group_digits(used),
                     group_digits(length),
@@ -1868,7 +2016,7 @@ impl App {
         )
     }
 
-    /// The line where a compacted chat's recent messages start.
+    /// The line where a compacted session's recent messages start.
     fn compaction_note<'a>(&self, compaction: &'a Compaction) -> Element<'a, Message> {
         let toggle = button(text(if self.show_summary { "Hide summary" } else { "Show summary" }).size(12))
             .style(button::text)
@@ -1894,7 +2042,7 @@ impl App {
         note.into()
     }
 
-    fn view_chat_settings(&self, id: Uuid) -> Element<'_, Message> {
+    fn view_session_settings(&self, id: Uuid) -> Element<'_, Message> {
         let Some(session) = self.session(id) else {
             return space().into();
         };
@@ -1907,12 +2055,12 @@ impl App {
         }
         let image_settings: Element<'_, Message> = if self.model_kind(&session.model) == ModelKind::Image {
             column![
-                text("Image size").size(13).style(text::secondary),
+                text("Image size").size(13),
                 pick_list(IMAGE_SIZES, Some(ImageSize(session.image_size)), move |s: ImageSize| {
                     Message::ImageSizeSelected(id, s.0)
                 })
                 .width(Fill),
-                text("Steps").size(13).style(text::secondary),
+                text("Steps").size(13),
                 pick_list(STEP_CHOICES, Some(Steps(session.image_steps)), move |s: Steps| Message::StepsSelected(id, s.0))
                     .width(Fill),
             ]
@@ -1921,10 +2069,40 @@ impl App {
         } else {
             space().into()
         };
+        // Image models can't use tools, so folder access only shows for text
+        // models.
+        let folder_settings: Element<'_, Message> = if self.model_kind(&session.model) == ModelKind::Image {
+            space().into()
+        } else {
+            self.view_access(id, session)
+        };
+        container(
+            column![
+                text("Session settings").size(18),
+                text("Model").size(13),
+                pick_list(models, current, move |m: ModelInfo| Message::SessionModelSelected(id, m.name)).width(Fill),
+                image_settings,
+                folder_settings,
+                space().height(Fill),
+                button(text("Delete session").width(Fill))
+                    .style(button::danger)
+                    .width(Fill)
+                    .on_press(Message::DeleteSession(id)),
+            ]
+            .spacing(10),
+        )
+        .padding(16)
+        .width(Length::Fixed(SESSION_SETTINGS_WIDTH))
+        .height(Fill)
+        .into()
+    }
+
+    /// Web access, folders and approval, for a session or for the project it
+    /// belongs to.
+    fn view_access<'a>(&self, id: Uuid, session: &'a Session) -> Element<'a, Message> {
         let folders: Element<'_, Message> = if session.allowed_folders.is_empty() {
             text("No folders granted. Add one to let the model read, write and run commands there.")
                 .size(13)
-                .style(text::secondary)
                 .into()
         } else {
             column(session.allowed_folders.iter().enumerate().map(|(i, f)| {
@@ -1942,52 +2120,27 @@ impl App {
             .spacing(6)
             .into()
         };
-        // Image models can't use tools, so folder access only shows for chat
-        // models.
-        let folder_settings: Element<'_, Message> = if self.model_kind(&session.model) == ModelKind::Image {
-            space().into()
-        } else {
-            column![
-                text("Web access").size(13).style(text::secondary),
-                checkbox(session.search_access)
-                    .label("Let the model search your index")
-                    .on_toggle(Message::SearchAccessToggled)
-                    .text_size(13),
-                checkbox(session.web_access)
-                    .label("Let the model fetch public web pages")
-                    .on_toggle(Message::WebAccessToggled)
-                    .text_size(13),
-                text("Folder access").size(13).style(text::secondary),
-                folders,
-                button(text("Add folder…").size(13))
-                    .style(button::secondary)
-                    .on_press(Message::AddFolderClicked(id)),
-                checkbox(session.ask_before_running)
-                    .label("Ask before running commands, writing files or fetching pages")
-                    .on_toggle(move |ask| Message::AskBeforeRunning(id, ask))
-                    .text_size(13),
-            ]
-            .spacing(10)
-            .into()
-        };
-        container(
-            column![
-                text("Chat settings").size(18),
-                text("Model").size(13).style(text::secondary),
-                pick_list(models, current, move |m: ModelInfo| Message::ChatModelSelected(id, m.name)).width(Fill),
-                image_settings,
-                folder_settings,
-                space().height(Fill),
-                button(text("Delete chat").width(Fill))
-                    .style(button::danger)
-                    .width(Fill)
-                    .on_press(Message::DeleteSession(id)),
-            ]
-            .spacing(10),
-        )
-        .padding(16)
-        .width(Length::Fixed(CHAT_SETTINGS_WIDTH))
-        .height(Fill)
+        column![
+            text("Web access").size(13),
+            checkbox(session.search_access)
+                .label("Let the model search with Sift")
+                .on_toggle(Message::SearchAccessToggled)
+                .text_size(13),
+            checkbox(session.web_access)
+                .label("Let the model fetch public web pages")
+                .on_toggle(Message::WebAccessToggled)
+                .text_size(13),
+            text("Folder access").size(13),
+            folders,
+            button(text("Add folder…").size(13))
+                .style(button::secondary)
+                .on_press(Message::AddFolderClicked(id)),
+            checkbox(session.ask_before_running)
+                .label("Ask before running commands, writing files or fetching pages")
+                .on_toggle(move |ask| Message::AskBeforeRunning(id, ask))
+                .text_size(13),
+        ]
+        .spacing(10)
         .into()
     }
 
@@ -1998,13 +2151,13 @@ impl App {
             Models::Failed(e) => text(e).style(text::danger).into(),
         };
         let search_status: Element<'_, Message> = match &self.search_status {
-            None => text("Checking the search server…").size(13).into(),
-            Some(Ok(version)) => text(format!("Search server answered (lsearch {version}).")).size(13).style(text::success).into(),
+            None => text("Checking the Sift server…").size(13).into(),
+            Some(Ok(version)) => text(format!("Sift answered (version {version}).")).size(13).style(text::success).into(),
             Some(Err(e)) => text(e).size(13).style(text::danger).into(),
         };
         let content = column![
             text("Settings").size(28),
-            text("vkllm server address").style(text::secondary),
+            text("vkllm server address"),
             text_input("127.0.0.1:11434", &self.address_draft)
                 .on_input(Message::AddressChanged)
                 .on_submit(Message::SettingsSaved)
@@ -2013,24 +2166,24 @@ impl App {
                 .size(13)
                 .style(text::secondary),
             status,
-            text("Local search server").style(text::secondary),
+            text("Sift server"),
             text_input("127.0.0.1:8080", &self.search_draft)
                 .on_input(Message::SearchAddressChanged)
                 .on_submit(Message::SettingsSaved)
                 .padding(10),
-            text("Address of your lsearch server, used by the model's web_search tool, like 127.0.0.1:8080. Port 80 if you leave the port out.")
+            text("Address of your Sift server, used by the model's web_search tool, like 127.0.0.1:8080. Port 80 if you leave the port out.")
                 .size(13)
                 .style(text::secondary),
             search_status,
-            text("Reading search results").style(text::secondary),
+            text("Reading search results"),
             pick_list(search::ReadMode::ALL, Some(self.search_read_draft), Message::SearchReadSelected).width(Fill),
             text(match self.search_read_draft {
-                search::ReadMode::Stored => "The model reads the text lsearch saved when it crawled the page. Works offline; as fresh as your last crawl.",
-                search::ReadMode::Live => "The model reads the current page, as Markdown. Falls back to the stored copy if the fetch fails. Only pages in your index can be read.",
+                search::ReadMode::Stored => "The model reads the text Sift saved when it crawled the page. Works offline; as fresh as your last crawl.",
+                search::ReadMode::Live => "The model reads the current page, as Markdown. Falls back to the stored copy if the fetch fails. Only pages in your Sift index can be read.",
             })
             .size(13)
             .style(text::secondary),
-            text("Your network's domains").style(text::secondary),
+            text("Your network's domains"),
             text_input("localhost, local, lan", &self.local_domains_draft)
                 .on_input(Message::LocalDomainsChanged)
                 .on_submit(Message::SettingsSaved)
@@ -2038,7 +2191,7 @@ impl App {
             text("For live reads. Indexed pages under these domains (and their subdomains) or at private IP addresses may be read from your own network. Pages can't redirect to any other local address. Separate with commas.")
                 .size(13)
                 .style(text::secondary),
-            text("Tool rounds").style(text::secondary),
+            text("Tool rounds"),
             checkbox(self.limit_rounds_draft).label("Limit tool rounds per message").on_toggle(Message::LimitRoundsToggled),
             {
                 let input = text_input("25", &self.round_limit_draft).padding(10).width(120);
@@ -2049,9 +2202,9 @@ impl App {
                 }
             },
             text(if self.limit_rounds_draft {
-                "How many times the model may use tools and continue before it stops and waits for you. Applies to every chat."
+                "How many times the model may use tools and continue before it stops and waits for you. Applies to every session."
             } else {
-                "No limit: the model keeps using tools until it answers or you press Stop. Applies to every chat."
+                "No limit: the model keeps using tools until it answers or you press Stop. Applies to every session."
             })
             .size(13)
             .style(text::secondary),
@@ -2061,13 +2214,13 @@ impl App {
             ]
             .spacing(8),
             rule::horizontal(1),
-            text("About").style(text::secondary),
+            text("About"),
             text(LEGAL_NOTICE).size(13).style(text::secondary),
             button(if self.show_license { "Hide license" } else { "Show license" })
                 .style(button::secondary)
                 .on_press(Message::LicenseToggled),
         ]
-        .push(self.show_license.then(|| text(LICENSE_TEXT).size(12).font(iced::Font::MONOSPACE)))
+        .push(self.show_license.then(|| text(LICENSE_TEXT).size(12).font(theme::MONO)))
         .spacing(14)
         .max_width(560);
         scrollable(container(content).center_x(Fill).padding(32)).into()
@@ -2118,45 +2271,64 @@ fn round_limit_text(settings: &Settings) -> String {
     settings.tool_round_limit.unwrap_or(DEFAULT_TOOL_ROUND_LIMIT).to_string()
 }
 
-/// The lsearch client the settings describe.
+/// The Sift client the settings describe.
 fn search_client(settings: &Settings) -> search::Client {
     search::Client::new(&settings.search_address)
         .with_read_mode(settings.search_read)
         .with_local_domains(settings.local_domains.clone())
 }
 
-/// One tool call in the chat, with Allow/Deny buttons when it is waiting.
-fn tool_call_card(call: &ToolCall, waiting: bool, running: bool) -> Element<'_, Message> {
-    let mut card = column![selectable::plain(call.summary()).font(iced::Font::MONOSPACE).size(13)].spacing(8);
+/// One tool call in the session, with Allow/Deny buttons when it is waiting.
+fn tool_call_card(id: Uuid, call: &ToolCall, waiting: bool, running: bool, in_project: bool) -> Element<'_, Message> {
+    let mut card = column![selectable::plain(call.summary()).font(theme::MONO).size(13)].spacing(8);
     if running {
         card = card.push(text("Running…").size(12).style(text::secondary));
     }
     if waiting {
-        card = card.push(
-            row![
-                button(text("Allow").size(13)).on_press(Message::ApproveTool { always: false }),
-                button(text("Always allow in this chat").size(13))
-                    .style(button::secondary)
-                    .on_press(Message::ApproveTool { always: true }),
-                button(text("Deny").size(13)).style(button::danger).on_press(Message::DenyTool),
-            ]
-            .spacing(8),
-        );
+        card = card.push(approval_buttons(id, in_project));
     }
     container(card).padding([8, 12]).width(Fill).style(container::bordered_box).into()
 }
 
-/// How many lines of a tool's output the chat shows.
+fn approval_buttons<'a>(id: Uuid, in_project: bool) -> Element<'a, Message> {
+    let always = if in_project { "Always allow in this project" } else { "Always allow in this session" };
+    row![
+        button(text("Allow").size(13)).on_press(Message::ApproveTool { id, always: false }),
+        button(text(always).size(13))
+            .style(button::secondary)
+            .on_press(Message::ApproveTool { id, always: true }),
+        button(text("Deny").size(13)).style(button::danger).on_press(Message::DenyTool(id)),
+    ]
+    .spacing(8)
+    .wrap()
+    .into()
+}
+
+/// What the session lets the model use, apart from a project's own tools.
+fn abilities(session: &Session) -> Abilities {
+    Abilities {
+        folders: !session.allowed_folders.is_empty(),
+        web: session.web_access,
+        search: session.search_access,
+    }
+}
+
+/// Whether this is a call to one of the tools a project gives the session.
+fn is_project_tool(session: &Session, call: &ToolCall) -> bool {
+    session.project.is_some_and(|l| project::is_offered(&call.function.name, l.role))
+}
+
+/// How many lines of a tool's output the session shows.
 const TOOL_OUTPUT_LINES: usize = 12;
 
-/// A tool's output, cut to the first lines so long logs don't flood the chat.
+/// A tool's output, cut to the first lines so long logs don't flood the session.
 fn tool_output(output: &str) -> Element<'_, Message> {
     let lines: Vec<&str> = output.lines().collect();
     let mut shown = lines.iter().take(TOOL_OUTPUT_LINES).copied().collect::<Vec<_>>().join("\n");
     if lines.len() > TOOL_OUTPUT_LINES {
         shown.push_str(&format!("\n… {} more lines", lines.len() - TOOL_OUTPUT_LINES));
     }
-    container(selectable::plain(shown).font(iced::Font::MONOSPACE).size(12).style(text::secondary))
+    container(selectable::plain(shown).font(theme::MONO).size(12).style(text::secondary))
         .padding([6, 12])
         .width(Fill)
         .style(container::rounded_box)

@@ -4,11 +4,11 @@
 //! the UI: what the server says about a model's context window, the token
 //! counts it reports after a reply, and a compaction summary.
 //!
-//! cargo run --example context_check -- [address] [chat model]
+//! cargo run --example context_check -- [address] [text model]
 
 use futures::StreamExt;
 use std::time::Instant;
-use vkllm_harness::api::{ChatEvent, ChatMessage, Client, ModelKind};
+use vkllm_harness::api::{ReplyEvent, SessionMessage, Client, ModelKind};
 use vkllm_harness::context;
 use vkllm_harness::tools::{FunctionCall, ToolCall};
 
@@ -21,7 +21,7 @@ async fn main() {
         Some(model) => model.clone(),
         None => {
             let models = client.list_models().await.expect("list models");
-            models.into_iter().find(|m| m.kind == ModelKind::Chat).expect("a chat model").name
+            models.into_iter().find(|m| m.kind == ModelKind::Text).expect("a text model").name
         }
     };
     let base = vkllm_harness::api::normalize_address(&address);
@@ -39,13 +39,13 @@ async fn main() {
     println!("  context length before loading: {:?}", client.context_length(&model).await);
 
     println!("\n== Token counts after a reply");
-    let mut history = vec![ChatMessage::user("Name three rivers in Europe, one line each.", vec![])];
-    let (reply, usage) = chat(&client, &model, history.clone()).await;
+    let mut history = vec![SessionMessage::user("Name three rivers in Europe, one line each.", vec![])];
+    let (reply, usage) = session(&client, &model, history.clone()).await;
     println!("  reply: {}", reply.trim().replace('\n', " | "));
     println!("  usage: {usage:?}  (estimate for the request: {})", context::estimate_messages(&history));
-    history.push(ChatMessage::assistant(reply));
-    history.push(ChatMessage::user("Now one more river.", vec![]));
-    let (_, usage) = chat(&client, &model, history.clone()).await;
+    history.push(SessionMessage::assistant(reply));
+    history.push(SessionMessage::user("Now one more river.", vec![]));
+    let (_, usage) = session(&client, &model, history.clone()).await;
     println!(
         "  follow-up usage: {usage:?}  (estimate: {}; a prompt count far below it means the server left out cached tokens)",
         context::estimate_messages(&history)
@@ -79,8 +79,8 @@ async fn main() {
 }
 
 /// A made-up agent run: one request, then rounds of tool calls.
-fn agent_run() -> Vec<ChatMessage> {
-    let mut messages = vec![ChatMessage::user(
+fn agent_run() -> Vec<SessionMessage> {
+    let mut messages = vec![SessionMessage::user(
         "Convert the Vulkan tutorial's 'Drawing a triangle' chapter to Rust with the ash crate, in the folder \
          triangle/, and make sure it builds.",
         vec![],
@@ -93,7 +93,7 @@ fn agent_run() -> Vec<ChatMessage> {
         ("cargo", "[\"run\"]", "Validation layers on. Window opened; drew 120 frames; exited cleanly."),
     ];
     for (i, (program, args, output)) in steps.iter().enumerate() {
-        let mut call = ChatMessage::assistant(format!("Step {}: running {program} {args}.", i + 1));
+        let mut call = SessionMessage::assistant(format!("Step {}: running {program} {args}.", i + 1));
         call.tool_calls.push(ToolCall {
             function: FunctionCall {
                 name: "run_command".into(),
@@ -101,21 +101,21 @@ fn agent_run() -> Vec<ChatMessage> {
             },
         });
         messages.push(call);
-        messages.push(ChatMessage::tool_result("run_command", format!("{output}\n{}", "(build log) ".repeat(150))));
+        messages.push(SessionMessage::tool_result("run_command", format!("{output}\n{}", "(build log) ".repeat(150))));
     }
-    messages.push(ChatMessage::assistant("The triangle renders. Next I'll write the HTML pages."));
+    messages.push(SessionMessage::assistant("The triangle renders. Next I'll write the HTML pages."));
     messages
 }
 
-async fn chat(client: &Client, model: &str, history: Vec<ChatMessage>) -> (String, Option<(u32, u32)>) {
+async fn session(client: &Client, model: &str, history: Vec<SessionMessage>) -> (String, Option<(u32, u32)>) {
     let mut text = String::new();
     let mut usage = None;
-    let mut stream = Box::pin(client.chat(model.to_string(), history, None));
+    let mut stream = Box::pin(client.stream_reply(model.to_string(), history, None));
     while let Some(event) = stream.next().await {
         match event {
-            ChatEvent::Delta(d) => text.push_str(&d),
-            ChatEvent::Usage { prompt, reply } => usage = Some((prompt, reply)),
-            ChatEvent::Error(e) => text.push_str(&format!("[error: {e}]")),
+            ReplyEvent::Delta(d) => text.push_str(&d),
+            ReplyEvent::Usage { prompt, reply } => usage = Some((prompt, reply)),
+            ReplyEvent::Error(e) => text.push_str(&format!("[error: {e}]")),
             _ => {}
         }
     }

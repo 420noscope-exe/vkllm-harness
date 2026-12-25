@@ -17,8 +17,12 @@ from collections import OrderedDict
 
 NAMES = re.compile(r"^(licen[cs]e|copying|notice|unlicense|copyright)([-._].*)?$", re.I)
 
-# Fonts that iced compiles into the binary, with the licenses they carry.
+# Fonts that are compiled into the binary, with the licenses they carry.
 FONTS = [
+    ("Open Sans Regular, Bold, Italic and Bold Italic (assets/fonts)", "Apache License 2.0",
+     "Digitized data copyright (c) 2010-2011, Google Corporation. License: assets/fonts/OpenSans-LICENSE.txt"),
+    ("Noto Sans Mono Regular (assets/fonts)", "SIL Open Font License 1.1",
+     "Copyright 2015 Google LLC. License: assets/fonts/NotoSansMono-LICENSE.txt"),
     ("Fira Sans Regular (iced default font)", "SIL Open Font License 1.1",
      "Digitized data copyright 2012-2016, The Mozilla Foundation and Telefonica S.A. "
      "Licensed under the SIL Open Font License, version 1.1: https://openfontlicense.org"),

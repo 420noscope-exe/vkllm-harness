@@ -3,7 +3,7 @@
 """A tiny stand-in for a vkllm server, for trying the app without one.
 
 Serves /api/tags and a streamed /api/chat that replies with some markdown.
-Chat models report a small context window (4096 tokens) and token counts,
+Text models report a small context window (4096 tokens) and token counts,
 so the context meter fills and auto-compact runs after a few messages.
 Run: python3 tools/mock_server.py [port]   (default 11434)
 """
@@ -79,7 +79,7 @@ class Handler(BaseHTTPRequestHandler):
             self.json({"model": request["model"], "message": {"role": "assistant", "content": summary}, "done": True})
             return
         sys.stderr.write(
-            f"chat model={request['model']} messages={len(request['messages'])} tools={bool(request.get('tools'))} "
+            f"request model={request['model']} messages={len(request['messages'])} tools={bool(request.get('tools'))} "
             f"roles={[m['role'] for m in request['messages']]} "
             f"images={len(last.get('images', []))} has_file={'<file name=' in prompt}\n"
         )
@@ -87,11 +87,21 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header("Content-Type", "application/x-ndjson")
         self.end_headers()
         if request.get("tools") and last["role"] == "user":
-            # Ask to use tools, the way a tool-capable model would.
-            calls = [
-                {"function": {"name": "list_directory", "arguments": {"path": "."}}},
-                {"function": {"name": "run_command", "arguments": {"program": "echo", "args": ["hello from", "a command"]}}},
-            ]
+            # Ask to use tools, the way a tool-capable model would. A project's
+            # orchestrator starts two agents on the user's messages.
+            names = [t["function"]["name"] for t in request["tools"]]
+            if "create_agent" in names and "[Message from agent" not in prompt:
+                calls = [
+                    {"function": {"name": "create_agent", "arguments": {"name": name, "task": f"Work on the {name} part."}}}
+                    for name in ("first", "second")
+                ]
+            elif "create_agent" in names:
+                calls = [{"function": {"name": "check_agents", "arguments": {}}}]
+            else:
+                calls = [
+                    {"function": {"name": "list_directory", "arguments": {"path": "."}}},
+                    {"function": {"name": "run_command", "arguments": {"program": "echo", "args": ["hello from", "a command"]}}},
+                ]
             chunk = {"model": request["model"], "message": {"role": "assistant", "content": "Let me look.", "tool_calls": calls}, "done": False}
             self.wfile.write((json.dumps(chunk) + "\n").encode())
             self.wfile.write((json.dumps({"model": request["model"], "done": True, "prompt_eval_count": prompt_tokens, "eval_count": 40}) + "\n").encode())

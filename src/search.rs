@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // Copyright (C) 2026 Pasquale Nicola Popolizio
-//! Searching the user's local-search server (`lsearch`), for the model's
+//! Searching the user's Sift server, for the model's
 //! `web_search` and `read_search_result` tools.
 //!
 //! The server's address comes from the harness settings, never from the
@@ -10,7 +10,7 @@
 use serde::{Deserialize, Serialize};
 use std::time::Duration;
 
-/// Where `lsearch serve --port 8080` listens on the same machine.
+/// Where a Sift server on the same machine listens.
 pub const DEFAULT_ADDRESS: &str = "http://127.0.0.1:8080";
 const TIMEOUT: Duration = Duration::from_secs(15);
 /// Results per search unless the model asks for another number.
@@ -21,8 +21,8 @@ const MAX_LIMIT: u64 = 20;
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ReadMode {
-    /// The text lsearch stored when it crawled the page. Nothing leaves
-    /// the search server.
+    /// The text Sift stored when it crawled the page. Nothing leaves
+    /// the Sift server.
     #[default]
     Stored,
     /// The live page from the internet, as Markdown, falling back to the
@@ -110,7 +110,7 @@ impl Client {
     pub async fn read(&self, url: &str, max_chars: usize) -> Result<String, String> {
         let stored = self.page(url).await.map_err(|e| {
             if e.contains("404") {
-                format!("{url} isn't in the local index. Use a URL exactly as web_search returned it.")
+                format!("{url} isn't in the Sift index. Use a URL exactly as web_search returned it.")
             } else {
                 e
             }
@@ -149,7 +149,7 @@ impl Client {
         self.get("/api/v1/search", &[("q", query), ("limit", &limit)]).await
     }
 
-    /// Searches, and when nothing matches (lsearch ANDs every word), tries
+    /// Searches, and when nothing matches (Sift ANDs every word), tries
     /// simpler versions of the query: without filler words and version
     /// numbers, then with fewer words. Returns the query that matched.
     pub async fn search_relaxed(&self, query: &str, limit: u64) -> Result<(String, Results), String> {
@@ -178,18 +178,18 @@ impl Client {
             .await
             .map_err(|e| {
                 if e.is_timeout() {
-                    format!("The search server at {} didn't answer in {} seconds.", self.base, TIMEOUT.as_secs())
+                    format!("The Sift server at {} didn't answer in {} seconds.", self.base, TIMEOUT.as_secs())
                 } else {
-                    format!("Couldn't reach the search server at {}. Is lsearch running? ({e})", self.base)
+                    format!("Couldn't reach the Sift server at {}. Is Sift running? ({e})", self.base)
                 }
             })?;
         let status = response.status();
-        let body = response.bytes().await.map_err(|e| format!("The search server stopped answering: {e}"))?;
+        let body = response.bytes().await.map_err(|e| format!("The Sift server stopped answering: {e}"))?;
         if !status.is_success() {
             let message = serde_json::from_slice::<ErrorBody>(&body).map(|b| b.error).unwrap_or_default();
-            return Err(format!("The search server answered {status}{}", if message.is_empty() { String::new() } else { format!(": {message}") }));
+            return Err(format!("The Sift server answered {status}{}", if message.is_empty() { String::new() } else { format!(": {message}") }));
         }
-        serde_json::from_slice(&body).map_err(|e| format!("The search server sent something unexpected: {e}"))
+        serde_json::from_slice(&body).map_err(|e| format!("The Sift server sent something unexpected: {e}"))
     }
 }
 
@@ -208,7 +208,7 @@ pub fn relaxations(query: &str) -> Vec<String> {
             out.push(q);
         }
     };
-    // Plain words, with site: filters reduced to their domain (lsearch
+    // Plain words, with site: filters reduced to their domain (Sift
     // matches site: against the domain only), quotes and punctuation removed.
     let mut sites = Vec::new();
     let mut words = Vec::new();
@@ -268,7 +268,7 @@ pub fn format_results_for(asked: &str, matched: &str, results: &Results) -> Stri
 pub fn format_results(query: &str, results: &Results) -> String {
     if results.results.is_empty() {
         return format!(
-            "No results for \"{query}\" in the local index. Try other words, fewer words, or site:docs.rs style filters."
+            "No results for \"{query}\" in the Sift index. Try other words, fewer words, or site:docs.rs style filters."
         );
     }
     let mut out = format!("{} result(s) for \"{query}\" (showing {}):\n", results.total, results.results.len());
@@ -366,6 +366,6 @@ mod tests {
     #[tokio::test]
     async fn reports_an_unreachable_server() {
         let error = Client::new("127.0.0.1:9").search("iced", 5).await.unwrap_err();
-        assert!(error.contains("Is lsearch running?"), "{error}");
+        assert!(error.contains("Is Sift running?"), "{error}");
     }
 }

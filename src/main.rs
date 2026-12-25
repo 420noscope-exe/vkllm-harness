@@ -3,14 +3,19 @@
 // Hide the console window on Windows release builds.
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
-//! vkllm harness: a desktop chat client for a vkllm (Ollama-compatible) server.
+//! vkllm harness: a desktop app for working with models on a vkllm (Ollama-compatible) server.
 
 mod composer;
 mod app;
 mod selectable;
+mod theme;
 
 fn main() -> iced::Result {
-    iced::application(app::App::boot, app::App::update, app::App::view)
+    let app = iced::application(app::App::boot, app::App::update, app::App::view);
+    theme::FONT_FILES
+        .into_iter()
+        .fold(app, |app, font| app.font(font))
+        .default_font(theme::SANS)
         .title(app::App::title)
         .theme(app::App::theme)
         .subscription(app::App::subscription)

@@ -3,7 +3,7 @@
 //! Client for the vkllm server, which speaks the Ollama HTTP API.
 //!
 //! Only the endpoints the app needs are covered: `/api/tags` to list models
-//! and `/api/chat` for streamed chat. Image generation (flux2-klein,
+//! and `/api/chat` for streamed replies. Image generation (flux2-klein,
 //! z-image-turbo) and tool calls are added in later slices.
 
 use crate::tools::ToolCall;
@@ -42,9 +42,9 @@ impl Attachment {
     }
 }
 
-/// One message in a chat, as the app stores it.
+/// One message in a session, as the app stores it.
 #[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct ChatMessage {
+pub struct SessionMessage {
     pub role: Role,
     pub content: String,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -55,11 +55,15 @@ pub struct ChatMessage {
     /// For `Role::Tool` messages, which tool produced this output.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tool_name: Option<String>,
+    /// For user messages another session of a project sent, who that was,
+    /// like `agent "Tests"`. `None` means the user wrote it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub from: Option<String>,
 }
 
-impl ChatMessage {
+impl SessionMessage {
     pub fn user(content: impl Into<String>, attachments: Vec<Attachment>) -> Self {
-        Self { role: Role::User, content: content.into(), attachments, tool_calls: Vec::new(), tool_name: None }
+        Self { role: Role::User, content: content.into(), attachments, tool_calls: Vec::new(), tool_name: None, from: None }
     }
 
     pub fn assistant(content: impl Into<String>) -> Self {
@@ -69,7 +73,13 @@ impl ChatMessage {
             attachments: Vec::new(),
             tool_calls: Vec::new(),
             tool_name: None,
+            from: None,
         }
+    }
+
+    /// A message from another session of the same project.
+    pub fn from_session(from: impl Into<String>, content: impl Into<String>) -> Self {
+        Self { from: Some(from.into()), ..Self::user(content, Vec::new()) }
     }
 
     pub fn tool_result(tool_name: impl Into<String>, output: impl Into<String>) -> Self {
@@ -79,11 +89,12 @@ impl ChatMessage {
             attachments: Vec::new(),
             tool_calls: Vec::new(),
             tool_name: Some(tool_name.into()),
+            from: None,
         }
     }
 
     fn system(content: String) -> Self {
-        Self { role: Role::System, content, attachments: Vec::new(), tool_calls: Vec::new(), tool_name: None }
+        Self { role: Role::System, content, attachments: Vec::new(), tool_calls: Vec::new(), tool_name: None, from: None }
     }
 
     /// The message in the shape `/api/chat` expects: images go in `images`
@@ -118,7 +129,7 @@ pub fn tool_reminder(definitions: &serde_json::Value) -> String {
         return String::new();
     }
     format!(
-        "\n\n(Note from the chat app: in this chat you can call these tools: {}. Use them when they help answer. Answer this message itself first; don't just carry on with earlier work unless it asks you to.)",
+        "\n\n(Note from the app: in this session you can call these tools: {}. Use them when they help answer. Answer this message itself first; don't just carry on with earlier work unless it asks you to.)",
         names.join(", ")
     )
 }
@@ -138,7 +149,8 @@ struct WireMessage<'a> {
 /// What a model is for, from `/api/show` capabilities.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ModelKind {
-    Chat,
+    /// Answers in text and can use tools.
+    Text,
     /// Text-to-image, like flux2-klein and z-image-turbo.
     Image,
     Embedding,
@@ -170,7 +182,7 @@ impl ModelKind {
             if caps.iter().any(|c| c == "embedding") && !caps.iter().any(|c| c == "completion") {
                 return ModelKind::Embedding;
             }
-            return ModelKind::Chat;
+            return ModelKind::Text;
         }
         let lower = name.to_ascii_lowercase();
         if ["flux", "z-image", "stable-diffusion", "sdxl"].iter().any(|k| lower.contains(k)) {
@@ -178,7 +190,7 @@ impl ModelKind {
         } else if lower.contains("embed") {
             ModelKind::Embedding
         } else {
-            ModelKind::Chat
+            ModelKind::Text
         }
     }
 }
@@ -197,9 +209,9 @@ pub struct Client {
     http: reqwest::Client,
 }
 
-/// Something that came back from a streamed chat.
+/// Something that came back while a reply streams.
 #[derive(Debug, Clone)]
-pub enum ChatEvent {
+pub enum ReplyEvent {
     /// More text for the assistant's reply.
     Delta(String),
     /// The assistant wants to run tools.
@@ -229,7 +241,7 @@ struct ModelEntry {
 }
 
 #[derive(Serialize)]
-struct ChatRequest<'a> {
+struct ModelRequest<'a> {
     model: &'a str,
     messages: Vec<WireMessage<'a>>,
     stream: bool,
@@ -240,7 +252,7 @@ struct ChatRequest<'a> {
 }
 
 #[derive(Deserialize)]
-struct ChatChunk {
+struct ReplyChunk {
     #[serde(default)]
     message: Option<ChunkMessage>,
     #[serde(default)]
@@ -330,49 +342,49 @@ impl Client {
         Ok(names)
     }
 
-    /// Streams a chat reply. The stream always ends with `Done` or `Error`.
+    /// Streams a reply. The stream always ends with `Done` or `Error`.
     /// With `tools`, the system prompt and tool definitions are sent too.
-    pub fn chat(
+    pub fn stream_reply(
         &self,
         model: String,
-        mut messages: Vec<ChatMessage>,
+        mut messages: Vec<SessionMessage>,
         tools: Option<(String, serde_json::Value)>,
-    ) -> impl Stream<Item = ChatEvent> + Send + 'static {
+    ) -> impl Stream<Item = ReplyEvent> + Send + 'static {
         let mut wire_reminder = None;
         let tool_definitions = tools.map(|(system, definitions)| {
-            messages.insert(0, ChatMessage::system(system));
-            // After a long chat, models (gemma4 especially) forget the tools
+            messages.insert(0, SessionMessage::system(system));
+            // After a long session, models (gemma4 especially) forget the tools
             // described at the top and say they have none. Repeat their
             // names at the end of the latest user message, on the wire only.
             let index = messages.iter().rposition(|m| m.role == Role::User);
             wire_reminder = index.map(|i| (i, tool_reminder(&definitions)));
             definitions
         });
-        let mut wire: Vec<WireMessage<'_>> = messages.iter().map(ChatMessage::to_wire).collect();
+        let mut wire: Vec<WireMessage<'_>> = messages.iter().map(SessionMessage::to_wire).collect();
         if let Some((index, reminder)) = wire_reminder {
             wire[index].content.push_str(&reminder);
         }
         let request = self
             .http
             .post(format!("{}/api/chat", self.base))
-            .json(&ChatRequest {
+            .json(&ModelRequest {
                 model: &model,
                 messages: wire,
                 stream: true,
                 // Vendor sampling values and a larger context; with tools,
                 // also stop Gemma where it starts writing made-up tool
                 // results, so the real ones run.
-                options: Some(crate::sampling::chat_options(&model, tool_definitions.is_some())),
+                options: Some(crate::sampling::request_options(&model, tool_definitions.is_some())),
                 tools: tool_definitions.as_ref(),
             });
         stream_events(request)
     }
 
-    /// Gets a whole reply at once, without tools. Used to summarize a chat
+    /// Gets a whole reply at once, without tools. Used to summarize a session
     /// when it is compacted. Pass the context window the model is loaded
     /// with as `num_ctx`: a request with another size makes the server
     /// reload the model.
-    pub async fn complete(&self, model: &str, messages: &[ChatMessage], num_ctx: Option<u32>) -> Result<String, String> {
+    pub async fn complete(&self, model: &str, messages: &[SessionMessage], num_ctx: Option<u32>) -> Result<String, String> {
         #[derive(Deserialize)]
         struct Reply {
             #[serde(default)]
@@ -383,9 +395,9 @@ impl Client {
         let response = self
             .http
             .post(format!("{}/api/chat", self.base))
-            .json(&ChatRequest {
+            .json(&ModelRequest {
                 model,
-                messages: messages.iter().map(ChatMessage::to_wire).collect(),
+                messages: messages.iter().map(SessionMessage::to_wire).collect(),
                 stream: false,
                 tools: None,
                 options: num_ctx.map(|n| serde_json::json!({ "num_ctx": n })),
@@ -452,7 +464,7 @@ impl Client {
         model: String,
         prompt: String,
         options: ImageOptions,
-    ) -> impl Stream<Item = ChatEvent> + Send + 'static {
+    ) -> impl Stream<Item = ReplyEvent> + Send + 'static {
         let mut body = serde_json::json!({ "model": model, "prompt": prompt, "stream": true });
         for (key, value) in [("width", options.width), ("height", options.height), ("steps", options.steps)] {
             if let Some(value) = value {
@@ -483,7 +495,7 @@ fn same_model(a: &str, b: &str) -> bool {
 
 /// Sends a request and turns its NDJSON reply into events. The stream always
 /// ends with `Done` or `Error`.
-fn stream_events(request: reqwest::RequestBuilder) -> impl Stream<Item = ChatEvent> + Send + 'static {
+fn stream_events(request: reqwest::RequestBuilder) -> impl Stream<Item = ReplyEvent> + Send + 'static {
         enum State {
             Start(reqwest::RequestBuilder),
             Reading {
@@ -497,15 +509,15 @@ fn stream_events(request: reqwest::RequestBuilder) -> impl Stream<Item = ChatEve
             match state {
                 State::Finished => None,
                 State::Start(request) => match request.send().await {
-                    Err(e) => Some((vec![ChatEvent::Error(format!("Request failed: {e}"))], State::Finished)),
+                    Err(e) => Some((vec![ReplyEvent::Error(format!("Request failed: {e}"))], State::Finished)),
                     Ok(response) if !response.status().is_success() => {
                         let status = response.status();
                         let body = response.text().await.unwrap_or_default();
-                        let detail = serde_json::from_str::<ChatChunk>(&body)
+                        let detail = serde_json::from_str::<ReplyChunk>(&body)
                             .ok()
                             .and_then(|c| c.error)
                             .unwrap_or(body);
-                        Some((vec![ChatEvent::Error(format!("Server returned {status}: {detail}"))], State::Finished))
+                        Some((vec![ReplyEvent::Error(format!("Server returned {status}: {detail}"))], State::Finished))
                     }
                     Ok(response) => Some((
                         Vec::new(),
@@ -519,7 +531,7 @@ fn stream_events(request: reqwest::RequestBuilder) -> impl Stream<Item = ChatEve
                         while let Some(pos) = buffer.iter().position(|&b| b == b'\n') {
                             let line: Vec<u8> = buffer.drain(..=pos).collect();
                             for event in parse_line(&line) {
-                                let end = matches!(event, ChatEvent::Done | ChatEvent::Error(_));
+                                let end = matches!(event, ReplyEvent::Done | ReplyEvent::Error(_));
                                 events.push(event);
                                 if end {
                                     return Some((events, State::Finished));
@@ -528,12 +540,12 @@ fn stream_events(request: reqwest::RequestBuilder) -> impl Stream<Item = ChatEve
                         }
                         Some((events, State::Reading { body, buffer }))
                     }
-                    Some(Err(e)) => Some((vec![ChatEvent::Error(format!("Connection lost: {e}"))], State::Finished)),
+                    Some(Err(e)) => Some((vec![ReplyEvent::Error(format!("Connection lost: {e}"))], State::Finished)),
                     None => {
                         // Body ended; handle a final line without a newline.
                         let mut events = parse_line(&buffer);
-                        if !events.iter().any(|e| matches!(e, ChatEvent::Done | ChatEvent::Error(_))) {
-                            events.push(ChatEvent::Done);
+                        if !events.iter().any(|e| matches!(e, ReplyEvent::Done | ReplyEvent::Error(_))) {
+                            events.push(ReplyEvent::Done);
                         }
                         Some((events, State::Finished))
                     }
@@ -543,39 +555,39 @@ fn stream_events(request: reqwest::RequestBuilder) -> impl Stream<Item = ChatEve
         .flat_map(futures::stream::iter)
 }
 
-fn parse_line(line: &[u8]) -> Vec<ChatEvent> {
+fn parse_line(line: &[u8]) -> Vec<ReplyEvent> {
     let Some(text) = std::str::from_utf8(line).ok().map(str::trim) else {
-        return vec![ChatEvent::Error("Server sent invalid UTF-8".into())];
+        return vec![ReplyEvent::Error("Server sent invalid UTF-8".into())];
     };
     if text.is_empty() {
         return Vec::new();
     }
-    match serde_json::from_str::<ChatChunk>(text) {
-        Err(e) => vec![ChatEvent::Error(format!("Bad chunk from server: {e}"))],
+    match serde_json::from_str::<ReplyChunk>(text) {
+        Err(e) => vec![ReplyEvent::Error(format!("Bad chunk from server: {e}"))],
         Ok(chunk) => {
             if let Some(error) = chunk.error {
-                return vec![ChatEvent::Error(error)];
+                return vec![ReplyEvent::Error(error)];
             }
             let mut events = Vec::new();
             if let Some(message) = chunk.message {
                 if !message.content.is_empty() {
-                    events.push(ChatEvent::Delta(message.content));
+                    events.push(ReplyEvent::Delta(message.content));
                 }
                 if !message.tool_calls.is_empty() {
-                    events.push(ChatEvent::ToolCalls(message.tool_calls));
+                    events.push(ReplyEvent::ToolCalls(message.tool_calls));
                 }
             }
             if let (Some(completed), Some(total)) = (chunk.completed, chunk.total) {
-                events.push(ChatEvent::ImageProgress { completed, total });
+                events.push(ReplyEvent::ImageProgress { completed, total });
             }
             if let Some(image) = chunk.image.filter(|i| !i.is_empty()) {
-                events.push(ChatEvent::Image(image));
+                events.push(ReplyEvent::Image(image));
             }
             if chunk.done {
                 if let Some(prompt) = chunk.prompt_eval_count {
-                    events.push(ChatEvent::Usage { prompt, reply: chunk.eval_count.unwrap_or(0) });
+                    events.push(ReplyEvent::Usage { prompt, reply: chunk.eval_count.unwrap_or(0) });
                 }
-                events.push(ChatEvent::Done);
+                events.push(ReplyEvent::Done);
             }
             events
         }
@@ -599,11 +611,11 @@ mod tests {
     fn detects_model_kinds() {
         let caps = |c: &[&str]| c.iter().map(|s| s.to_string()).collect::<Vec<_>>();
         assert_eq!(ModelKind::detect("x/z-image-turbo", Some(&caps(&["image"]))), ModelKind::Image);
-        assert_eq!(ModelKind::detect("gemma4", Some(&caps(&["completion"]))), ModelKind::Chat);
+        assert_eq!(ModelKind::detect("gemma4", Some(&caps(&["completion"]))), ModelKind::Text);
         assert_eq!(ModelKind::detect("mxbai-embed-large", Some(&caps(&["embedding"]))), ModelKind::Embedding);
         assert_eq!(ModelKind::detect("x/flux2-klein:4b", None), ModelKind::Image);
         assert_eq!(ModelKind::detect("nomic-embed-text", None), ModelKind::Embedding);
-        assert_eq!(ModelKind::detect("qwen3", None), ModelKind::Chat);
+        assert_eq!(ModelKind::detect("qwen3", None), ModelKind::Text);
     }
 
     #[test]
@@ -630,7 +642,7 @@ mod tests {
     fn reports_usage_before_done() {
         assert!(matches!(
             parse_line(br#"{"done":true,"prompt_eval_count":120,"eval_count":30}"#).as_slice(),
-            [ChatEvent::Usage { prompt: 120, reply: 30 }, ChatEvent::Done]
+            [ReplyEvent::Usage { prompt: 120, reply: 30 }, ReplyEvent::Done]
         ));
     }
 
@@ -642,7 +654,7 @@ mod tests {
 
     #[test]
     fn attachments_go_on_the_wire() {
-        let message = ChatMessage::user(
+        let message = SessionMessage::user(
             "look",
             vec![
                 Attachment::Image { name: "a.png".into(), data: "QUJD".into() },
@@ -661,26 +673,26 @@ mod tests {
     fn parses_chunks() {
         assert!(matches!(
             parse_line(br#"{"message":{"role":"assistant","content":"Hi"},"done":false}"#).as_slice(),
-            [ChatEvent::Delta(s)] if s == "Hi"
+            [ReplyEvent::Delta(s)] if s == "Hi"
         ));
-        assert!(matches!(parse_line(br#"{"done":true}"#).as_slice(), [ChatEvent::Done]));
+        assert!(matches!(parse_line(br#"{"done":true}"#).as_slice(), [ReplyEvent::Done]));
         assert!(matches!(
             parse_line(br#"{"message":{"content":"!"},"done":true}"#).as_slice(),
-            [ChatEvent::Delta(_), ChatEvent::Done]
+            [ReplyEvent::Delta(_), ReplyEvent::Done]
         ));
-        assert!(matches!(parse_line(br#"{"error":"no model"}"#).as_slice(), [ChatEvent::Error(_)]));
+        assert!(matches!(parse_line(br#"{"error":"no model"}"#).as_slice(), [ReplyEvent::Error(_)]));
         assert!(matches!(
             parse_line(br#"{"completed":2,"total":4,"done":false}"#).as_slice(),
-            [ChatEvent::ImageProgress { completed: 2, total: 4 }]
+            [ReplyEvent::ImageProgress { completed: 2, total: 4 }]
         ));
         assert!(matches!(
             parse_line(br#"{"done":true,"image":"iVBOR","response":""}"#).as_slice(),
-            [ChatEvent::Image(i), ChatEvent::Done] if i == "iVBOR"
+            [ReplyEvent::Image(i), ReplyEvent::Done] if i == "iVBOR"
         ));
         let calls = parse_line(
             br#"{"message":{"role":"assistant","content":"","tool_calls":[{"function":{"name":"run_command","arguments":{"program":"ls"}}}]},"done":false}"#,
         );
-        assert!(matches!(calls.as_slice(), [ChatEvent::ToolCalls(c)] if c[0].function.name == "run_command"));
+        assert!(matches!(calls.as_slice(), [ReplyEvent::ToolCalls(c)] if c[0].function.name == "run_command"));
         assert!(parse_line(b"  \n").is_empty());
     }
 }

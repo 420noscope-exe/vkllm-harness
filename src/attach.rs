@@ -43,7 +43,7 @@ fn load_one(path: &Path) -> Result<Attachment, String> {
         .unwrap_or_else(|| path.display().to_string());
     let metadata = std::fs::metadata(path).map_err(|e| format!("Could not read {name}: {e}"))?;
     if metadata.is_dir() {
-        return Err(format!("{name} is a folder. Grant folder access in chat settings instead."));
+        return Err(format!("{name} is a folder. Grant folder access in session settings instead."));
     }
 
     if is_image(path) {

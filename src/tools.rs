@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // Copyright (C) 2026 Pasquale Nicola Popolizio
-//! Tools the model can call to work in the folders granted to a chat.
+//! Tools the model can call to work in the folders granted to a session.
 //!
-//! Every path is resolved and checked against the chat's granted folders
+//! Every path is resolved and checked against the session's granted folders
 //! before anything is read, written or run. Commands are started directly
 //! with `std::process::Command` (no shell unless the model asks for one),
 //! with stdin closed and a time limit. Each command runs in its own process
@@ -46,7 +46,7 @@ pub struct ToolCall {
 #[serde(from = "RawFunctionCall")]
 pub struct FunctionCall {
     pub name: String,
-    /// Always sent as a JSON object: chat templates (gemma4's among them)
+    /// Always sent as a JSON object: prompt templates (gemma4's among them)
     /// refuse a string here with a 400.
     #[serde(serialize_with = "serialize_arguments")]
     pub arguments: Value,
@@ -74,9 +74,20 @@ fn as_object(value: Value) -> Value {
     }
 }
 
-/// The error for a call whose arguments couldn't be read, if this is one.
+/// The error for a call whose arguments couldn't be read or hold no values,
+/// if this is one.
 pub fn unreadable_error(call: &ToolCall) -> Option<String> {
     let args = call.function.arguments.as_object()?;
+    if let Some(Value::Object(properties)) = args.get("properties") {
+        // Small models (llama3.2:1b) send the tool's schema back.
+        let example: serde_json::Map<String, Value> = properties.keys().map(|k| (k.clone(), json!("..."))).collect();
+        return Some(format!(
+            "Error: This {} call holds the description of its arguments, not values for them. Call it again with \
+             your own values, like {}.",
+            call.function.name,
+            Value::Object(example)
+        ));
+    }
     if !args.contains_key(UNREADABLE_KEY) {
         return None;
     }
@@ -117,6 +128,7 @@ fn normalize_arguments(name: &str, arguments: Value) -> Value {
     let mut arguments = arguments;
     for _ in 0..2 {
         match &arguments {
+            Value::String(text) if text.trim().is_empty() => arguments = json!({}),
             Value::String(text) => match serde_json::from_str::<Value>(text.trim()) {
                 Ok(parsed) => arguments = parsed,
                 // Gemma's own syntax, `{key:<|"|>value<|"|>}`, passed on
@@ -143,6 +155,13 @@ fn normalize_arguments(name: &str, arguments: Value) -> Value {
                 }
             }
         }
+    }
+    // Values in the place where the schema has their descriptions.
+    if let Some(Value::Object(properties)) = arguments.get("properties")
+        && !properties.is_empty()
+        && properties.values().all(|v| !v.is_object())
+    {
+        return normalize_arguments(name, Value::Object(properties.clone()));
     }
     let Value::Object(mut obj) = as_object(arguments) else { unreachable!() };
     if obj.contains_key(UNREADABLE_KEY) {
@@ -171,6 +190,18 @@ fn normalize_arguments(name: &str, arguments: Value) -> Value {
             rename("content", &["contents", "text", "data", "body"]);
         }
         "web_search" => rename("query", &["q", "search", "search_query", "term"]),
+        "create_agent" => {
+            rename("name", &["agent", "agent_name", "title"]);
+            rename("task", &["prompt", "instructions", "message", "description", "goal"]);
+        }
+        "message_agent" => {
+            rename("agent", &["name", "agent_name", "to"]);
+            rename("message", &["text", "content", "prompt", "task", "instructions"]);
+        }
+        "check_agents" | "stop_agent" => rename("agent", &["name", "agent_name"]),
+        "add_to_project_memory" | "rewrite_project_memory" => {
+            rename("text", &["content", "contents", "note", "memory", "entry", "body"]);
+        }
         "fetch_url" | "read_search_result" => rename("url", &["link", "href", "uri", "address"]),
         _ => {}
     }
@@ -270,7 +301,7 @@ impl ToolCall {
         matches!(self.function.name.as_str(), "run_command" | "write_file" | "fetch_url")
     }
 
-    /// A one-line description for the chat view.
+    /// A one-line description for the session view.
     pub fn summary(&self) -> String {
         let args = &self.function.arguments;
         let s = |k: &str| args.get(k).and_then(Value::as_str).unwrap_or("").to_string();
@@ -295,6 +326,14 @@ impl ToolCall {
             "fetch_url" => format!("Fetch: {}", s("url")),
             "web_search" => format!("Search: {}", s("query")),
             "read_search_result" => format!("Read result: {}", s("url")),
+            "create_agent" => format!("Create agent: {}\n{}", s("name"), s("task")),
+            "message_agent" => format!("Message agent {}: {}", s("agent"), s("message")),
+            "check_agents" if s("agent").is_empty() => "Check on all agents".into(),
+            "check_agents" => format!("Check on agent: {}", s("agent")),
+            "stop_agent" => format!("Stop agent: {}", s("agent")),
+            "read_project_memory" => "Read project memory".into(),
+            "add_to_project_memory" => format!("Add to project memory:\n{}", s("text")),
+            "rewrite_project_memory" => "Rewrite project memory".into(),
             other => format!("{other}: {args}"),
         }
     }
@@ -364,8 +403,22 @@ pub fn has_text_tool_calls(content: &str) -> bool {
 }
 
 /// The tools the harness offers, by name.
-const TOOL_NAMES: [&str; 7] =
-    ["list_directory", "read_file", "write_file", "run_command", "fetch_url", "web_search", "read_search_result"];
+const TOOL_NAMES: &[&str] = &[
+    "list_directory",
+    "read_file",
+    "write_file",
+    "run_command",
+    "fetch_url",
+    "web_search",
+    "read_search_result",
+    "create_agent",
+    "message_agent",
+    "check_agents",
+    "stop_agent",
+    "read_project_memory",
+    "add_to_project_memory",
+    "rewrite_project_memory",
+];
 
 /// Gemma's quote token: strings are written as `<|"|>text<|"|>`.
 const GEMMA_QUOTE: &str = "<|\"|>";
@@ -523,14 +576,14 @@ fn parse_block(block: &str) -> Option<ToolCall> {
 /// Most characters of a fetched page that go back to the model.
 pub const FETCH_MAX_CHARS: usize = 40_000;
 
-/// What a chat lets the model use.
+/// What a session lets the model use.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Abilities {
-    /// The chat has granted folders: file tools and commands.
+    /// The session has granted folders: file tools and commands.
     pub folders: bool,
-    /// The chat has web access: `fetch_url`.
+    /// The session has web access: `fetch_url`.
     pub web: bool,
-    /// The chat may search the local index: `web_search` and
+    /// The session may search the Sift index: `web_search` and
     /// `read_search_result`.
     pub search: bool,
 }
@@ -543,7 +596,7 @@ impl Abilities {
     }
 }
 
-/// The tool definitions sent with `/api/chat` for what the chat allows.
+/// The tool definitions sent with `/api/chat` for what the session allows.
 pub fn definitions(abilities: Abilities) -> Value {
     let mut tools = Vec::new();
     if abilities.folders
@@ -570,7 +623,7 @@ pub fn definitions(abilities: Abilities) -> Value {
             "type": "function",
             "function": {
                 "name": "web_search",
-                "description": "Search the user's local search index (crawled sites such as Rust docs on docs.rs, and Wikipedia). Returns titles, URLs and snippets. Every word must appear on a page, so use 2 to 4 keywords (like \"iced text_editor\" or \"ash create_instance\"), not sentences or version numbers. Supports \"exact phrase\", -exclude, title:word and site:example.com (domain only).",
+                "description": "Search the user's local Sift index (crawled sites such as Rust docs on docs.rs, and Wikipedia). Returns titles, URLs and snippets. Every word must appear on a page, so use 2 to 4 keywords (like \"iced text_editor\" or \"ash create_instance\"), not sentences or version numbers. Supports \"exact phrase\", -exclude, title:word and site:example.com (domain only).",
                 "parameters": {
                     "type": "object",
                     "properties": {
@@ -597,7 +650,7 @@ pub fn definitions(abilities: Abilities) -> Value {
     Value::Array(tools)
 }
 
-/// Whether a chat with these abilities offers the named tool.
+/// Whether a session with these abilities offers the named tool.
 pub fn is_offered(name: &str, abilities: Abilities) -> bool {
     match name {
         "fetch_url" => abilities.web,
@@ -692,7 +745,7 @@ pub fn system_prompt(folders: &[PathBuf], web: bool, search: bool) -> String {
     }
     if search {
         prompt.push_str(
-            "You can search the user's local search index with web_search (it holds crawled sites such as Rust \
+            "You can search the user's local Sift index with web_search (it holds crawled sites such as Rust \
              crate docs) and read a result in full with read_search_result. Search with a few keywords before \
              answering questions about APIs or facts you are unsure of. Once you have read a relevant page, \
              answer; don't keep searching. Only cite URLs that came from your search results. ",
@@ -718,7 +771,7 @@ pub async fn fetch_url(call: &ToolCall) -> String {
 }
 
 /// Runs the model's `web_search` or `read_search_result` call against the
-/// search server in the harness settings.
+/// Sift server in the harness settings.
 pub async fn search(call: &ToolCall, client: &crate::search::Client) -> String {
     if let Some(error) = unreadable_error(call) {
         return error;
@@ -747,7 +800,7 @@ pub async fn search(call: &ToolCall, client: &crate::search::Client) -> String {
     result.unwrap_or_else(|e| format!("Error: {e}"))
 }
 
-/// The folders one chat may use.
+/// The folders one session may use.
 #[derive(Debug, Clone)]
 pub struct Sandbox {
     roots: Vec<PathBuf>,
@@ -760,7 +813,7 @@ impl Sandbox {
     }
 
     fn base(&self) -> Result<&Path, String> {
-        self.roots.first().map(PathBuf::as_path).ok_or_else(|| "No folders are granted to this chat.".to_string())
+        self.roots.first().map(PathBuf::as_path).ok_or_else(|| "No folders are granted to this session.".to_string())
     }
 
     fn inside(&self, path: &Path) -> bool {
@@ -1272,7 +1325,7 @@ impl Capture {
     }
 }
 
-/// Lets the app stop a running command (Stop, a deleted chat, closing the
+/// Lets the app stop a running command (Stop, a deleted session, closing the
 /// window). Cloning shares the flag.
 #[derive(Debug, Clone, Default)]
 pub struct Cancel(std::sync::Arc<std::sync::atomic::AtomicBool>);
@@ -1779,6 +1832,18 @@ mod tests {
     }
 
     #[test]
+    fn a_schema_sent_back_as_arguments_is_explained() {
+        let schema = json!({ "type": "object", "properties": { "path": { "type": "string" } }, "required": ["path"] });
+        let error = unreadable_error(&call("read_file", parsed("read_file", schema))).unwrap();
+        assert!(error.contains(r#"{"path":"..."}"#), "{error}");
+        let values = json!({ "type": "object", "properties": { "path": "a.txt" } });
+        assert_eq!(parsed("read_file", values), json!({ "path": "a.txt" }));
+        // Nothing at all is fine for a tool without arguments.
+        assert_eq!(parsed("read_project_memory", json!("")), json!({}));
+        assert!(unreadable_error(&call("read_project_memory", json!({}))).is_none());
+    }
+
+    #[test]
     fn tolerant_run_command_arguments() {
         assert_eq!(parsed("run_command", json!({"command": "ls"}))["program"], "ls");
         let a = parsed("run_command", json!({"cmd": "ls -la \"my dir\""}));
@@ -1856,7 +1921,7 @@ mod tests {
     }
 
     #[test]
-    fn offers_tools_by_chat_abilities() {
+    fn offers_tools_by_session_abilities() {
         let none = Abilities::NONE;
         let web = Abilities { web: true, ..Abilities::NONE };
         let folders = Abilities { folders: true, ..Abilities::NONE };

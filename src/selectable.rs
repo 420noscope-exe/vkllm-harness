@@ -293,7 +293,8 @@ impl<Message> Widget<Message, Theme, Renderer> for Selectable<'_, Message> {
 
         // Span decorations, as iced's rich text draws them.
         for (index, span) in (*self.spans).as_ref().iter().enumerate() {
-            let underline = span.underline || piece.hovered_link == Some(index);
+            // Always for links: their color alone is too faint to stand out.
+            let underline = span.underline || span.link.is_some();
             if span.highlight.is_none() && !underline && !span.strikethrough {
                 continue;
             }
@@ -692,7 +693,8 @@ impl<'a, Message: 'a, Key: Copy + PartialEq + 'static> From<Area<'a, Message, Ke
     }
 }
 
-/// Draws parsed markdown like `iced::widget::markdown::view`, selectable.
+/// Draws parsed markdown like `iced::widget::markdown::view`, selectable, with
+/// links underlined and code blocks in the code font.
 pub fn markdown<'a>(items: &'a [markdown::Item], settings: impl Into<markdown::Settings>) -> Element<'a, Uri> {
     markdown::view_with(items, settings, &Viewer { paragraphs: Break::Paragraph })
 }
@@ -762,9 +764,11 @@ impl<'a> markdown::Viewer<'a, Uri> for Viewer {
         _code: &'a str,
         lines: &'a [markdown::Text],
     ) -> Element<'a, Uri> {
+        // Each span carries its font, so set it there rather than on the text.
+        let mut code = settings;
+        code.style.font = settings.style.code_block_font;
         let lines = column(lines.iter().enumerate().map(|(i, line)| {
-            styled(line, settings, if i == 0 { self.paragraphs } else { Break::Line })
-                .font(settings.style.code_block_font)
+            styled(line, code, if i == 0 { self.paragraphs } else { Break::Line })
                 .size(settings.code_size)
                 .into()
         }));
