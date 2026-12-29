@@ -111,8 +111,9 @@ impl Server {
         }
     }
 
-    /// Checks what the user entered, before it is saved.
-    pub fn check(&self) -> Result<(), String> {
+    /// Checks what the user entered, before it is saved. `local_domains` are
+    /// the user's own network's, from Settings.
+    pub fn check(&self, local_domains: &[String]) -> Result<(), String> {
         if self.name.trim().is_empty() {
             return Err("Give the MCP server a name.".into());
         }
@@ -144,8 +145,8 @@ impl Server {
                 if let Some(name) = headers.keys().find(|n| reqwest::header::HeaderName::from_bytes(n.as_bytes()).is_err()) {
                     return Err(format!("\"{name}\" can't be the name of a header."));
                 }
-                if url.scheme() == "http" && !headers.is_empty() && !is_local_network(&url) {
-                    return Err("Use an https address: over http, others could read the headers and any token in them.".into());
+                if url.scheme() == "http" && !headers.is_empty() && !is_local_network(&url, local_domains) {
+                    return Err("Use an https address: over http, others could read the headers and any token in them. If the server is on your own network, add its domain to \"Your network's domains\" above first, and save.".into());
                 }
             }
         }
@@ -163,20 +164,20 @@ fn ip(host: &str) -> Option<std::net::IpAddr> {
 }
 
 /// Whether an address is on this computer or the user's own network.
-fn is_local_network(url: &reqwest::Url) -> bool {
+fn is_local_network(url: &reqwest::Url, local_domains: &[String]) -> bool {
     let Some(host) = host(url) else {
         return false;
     };
     match ip(&host) {
         Some(ip) => !crate::web::is_public(ip),
-        None => !host.contains('.') || crate::web::DEFAULT_LOCAL_DOMAINS.iter().any(|d| host.ends_with(&format!(".{d}"))),
+        None => !host.contains('.') || local_domains.iter().any(|d| host == *d || host.ends_with(&format!(".{d}"))),
     }
 }
 
 /// Checks a whole list: each server, and that their tools' names can't clash.
-pub fn check_all(servers: &[Server]) -> Result<(), String> {
+pub fn check_all(servers: &[Server], local_domains: &[String]) -> Result<(), String> {
     for (i, server) in servers.iter().enumerate() {
-        server.check()?;
+        server.check(local_domains)?;
         if let Some(other) = servers[..i].iter().find(|s| s.slug() == server.slug()) {
             return Err(format!("There already is an MCP server called \"{}\". Pick another name.", other.name));
         }
@@ -348,7 +349,7 @@ mod tests {
             "docs": {"type": "http", "url": "https://example.com/mcp", "headers": {"Authorization": "Bearer s3cret-value"}}}}"#;
         let servers = from_json(text).unwrap();
         assert_eq!(servers.len(), 2);
-        check_all(&servers).unwrap();
+        check_all(&servers, &[]).unwrap();
         assert!(!format!("{servers:?}").contains("s3cret"));
         // The harness's own file keeps the ids.
         assert_eq!(from_json(&to_json(&servers).to_string()).unwrap(), servers);
@@ -361,27 +362,29 @@ mod tests {
 
     #[test]
     fn servers_are_checked_before_saving() {
-        assert!(local("a", "npx -y server").check().is_ok());
-        assert!(local("a", "sudo npx server").check().is_err());
-        assert!(local("a", "sh -c 'sudo id'").check().is_err());
-        assert!(local("a", "./server").check().is_err());
-        assert!(local("  ", "npx").check().is_err());
-        assert!(local("日本", "npx").check().is_err());
+        assert!(local("a", "npx -y server").check(&[]).is_ok());
+        assert!(local("a", "sudo npx server").check(&[]).is_err());
+        assert!(local("a", "sh -c 'sudo id'").check(&[]).is_err());
+        assert!(local("a", "./server").check(&[]).is_err());
+        assert!(local("  ", "npx").check(&[]).is_err());
+        assert!(local("日本", "npx").check(&[]).is_err());
 
         let token = [("Authorization", "Bearer x")];
-        assert!(remote("https://example.com/mcp", &token).check().is_ok());
-        assert!(remote("http://example.com/mcp", &token).check().is_err());
-        assert!(remote("http://example.com/mcp", &[]).check().is_ok());
-        assert!(remote("http://127.0.0.1:8000/mcp", &token).check().is_ok());
-        assert!(remote("http://box:8000/mcp", &token).check().is_ok());
-        assert!(remote("https://user:pw@example.com/mcp", &[]).check().is_err());
-        assert!(remote("ftp://example.com", &[]).check().is_err());
+        assert!(remote("https://example.com/mcp", &token).check(&[]).is_ok());
+        assert!(remote("http://example.com/mcp", &token).check(&[]).is_err());
+        assert!(remote("http://example.com/mcp", &[]).check(&[]).is_ok());
+        assert!(remote("http://127.0.0.1:8000/mcp", &token).check(&[]).is_ok());
+        assert!(remote("http://box:8000/mcp", &token).check(&[]).is_ok());
+        let own = remote("http://mcp.home.example/mcp", &token);
+        assert!(own.check(&[]).is_err() && own.check(&["home.example".into()]).is_ok());
+        assert!(remote("https://user:pw@example.com/mcp", &[]).check(&[]).is_err());
+        assert!(remote("ftp://example.com", &[]).check(&[]).is_err());
     }
 
     #[test]
     fn names_cant_clash() {
         assert_eq!(local("My  Files (new)", "x").slug(), "my_files_new");
-        assert!(check_all(&[local("My files", "x"), local("my_files", "y")]).is_err());
+        assert!(check_all(&[local("My files", "x"), local("my_files", "y")], &[]).is_err());
     }
 
     #[test]

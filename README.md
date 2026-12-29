@@ -161,7 +161,8 @@ access. Only add servers you trust. What the harness does do:
 - A server's program gets only a few basic environment variables (such as `PATH`
   and `HOME`) and the ones you set, and runs in an empty folder of its own.
 - Headers are only sent to the server's own address, and over plain http only
-  within your network.
+  within your network (IP addresses, single names, and the domains in Settings
+  under "Your network's domains").
 
 ### Safety rules for tools
 

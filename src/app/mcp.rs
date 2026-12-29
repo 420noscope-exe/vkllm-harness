@@ -278,7 +278,7 @@ impl App {
             Some(old) => *old = server,
             None => servers.push(server),
         }
-        mcp::check_all(&servers)?;
+        mcp::check_all(&servers, &self.settings.local_domains)?;
         Ok((id, servers))
     }
 
@@ -348,7 +348,7 @@ impl App {
                     // A pasted id could be one that sessions already trust.
                     let added: Vec<Server> = added.into_iter().map(|s| Server { id: Uuid::new_v4(), ..s }).collect();
                     let servers: Vec<Server> = self.mcp.servers.iter().cloned().chain(added).collect();
-                    mcp::check_all(&servers)?;
+                    mcp::check_all(&servers, &self.settings.local_domains)?;
                     Ok(servers)
                 });
                 match added {

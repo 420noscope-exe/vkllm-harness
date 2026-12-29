@@ -313,7 +313,6 @@ impl Manager {
                 Ok(Launch::Local { program, args, env: filled(env)?, dir: self.folder_for(server)? })
             }
             Transport::Remote { url, headers } => {
-                server.check()?;
                 Ok(Launch::Remote { url: crate::web::parse_url(url)?.to_string(), headers: filled(headers)? })
             }
         }
