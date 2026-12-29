@@ -8,7 +8,7 @@ description = "Desktop app for working with models on a vkllm (Ollama-compatible
 [dependencies]
 base64 = "0.23.1"
 htmd = "=0.5.6"
-tokio = { version = "1.54.1", features = ["net"] }
+tokio = { version = "1.54.1", features = ["net", "process", "time"] }
 bytes = "1.12.2"
 chrono = { version = "0.4.45", features = ["serde"] }
 directories = "6.0.0"
@@ -17,9 +17,20 @@ iced = { version = "0.14", features = ["advanced", "markdown", "tokio", "image"]
 iced_aw = { version = "0.14", default-features = false, features = ["menu", "tab_bar"] }
 reqwest = { version = "0.12", default-features = false, features = ["json", "stream", "rustls-tls"] }
 rfd = "0.18"
+# The official MCP SDK, client side only. It brings its own reqwest; ring is
+# the TLS provider the harness already uses (see mcp::http_client).
+rmcp = { version = "3.17.1", default-features = false, features = ["client", "transport-async-rw", "transport-streamable-http-client-reqwest", "reqwest-tls-no-provider"] }
+http = "1"
+reqwest-mcp = { package = "reqwest", version = "0.13", default-features = false }
+rustls = { version = "0.23", default-features = false, features = ["ring"] }
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = "1.0.154"
 uuid = { version = "1.29.3", features = ["v4", "serde"] }
 
 [dev-dependencies]
 tokio = { version = "1.54.1", features = ["rt-multi-thread", "macros"] }
+
+# Starts itself as an MCP server, so it needs its own main.
+[[test]]
+name = "mcp"
+harness = false

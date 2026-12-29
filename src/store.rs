@@ -6,9 +6,12 @@
 //! platform data dir (on Linux, `~/.config/vkllm-harness` and
 //! `~/.local/share/vkllm-harness/sessions`). Each project is a folder in
 //! `projects` beside that, holding `project.json`, `project_memory.md` and a
-//! `sessions` folder with the orchestrator's and the agents' sessions.
+//! `sessions` folder with the orchestrator's and the agents' sessions. MCP
+//! servers are in `mcp.json` beside the settings, in a file of its own that
+//! only the user can read, since they can hold tokens.
 
 use crate::api::SessionMessage;
+use crate::mcp::{AllowedTool, Server};
 use crate::project::{Link, Project};
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
@@ -86,6 +89,12 @@ pub struct Session {
     /// go to the Sift server in Settings.
     #[serde(default = "yes")]
     pub search_access: bool,
+    /// The MCP servers the model can use, by id. None for new sessions.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub mcp_servers: Vec<Uuid>,
+    /// MCP tools that run without asking.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub mcp_allowed: Vec<AllowedTool>,
     /// Width and height for image models; `None` uses the server default.
     #[serde(default)]
     pub image_size: Option<(u32, u32)>,
@@ -132,6 +141,8 @@ impl Session {
             ask_before_running: true,
             web_access: false,
             search_access: true,
+            mcp_servers: Vec::new(),
+            mcp_allowed: Vec::new(),
             image_size: None,
             image_steps: None,
             compaction: None,
@@ -189,6 +200,38 @@ impl Store {
 
     pub fn save_settings(&self, settings: &Settings) -> Result<(), String> {
         write_json(&self.config_dir.join("settings.json"), settings)
+    }
+
+    /// Loads the MCP servers. A file that can't be read is set aside, so that
+    /// saving doesn't replace it.
+    pub fn load_mcp_servers(&self) -> Result<Vec<Server>, String> {
+        let path = self.config_dir.join("mcp.json");
+        let text = match std::fs::read_to_string(&path) {
+            Ok(text) => text,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+            Err(e) => return Err(format!("Could not read the MCP servers from {}: {e}", path.display())),
+        };
+        let servers = crate::mcp::from_json(&text).map_err(|e| {
+            let aside = path.with_file_name("mcp.unreadable.json");
+            let _ = std::fs::rename(&path, &aside);
+            format!("Could not read the MCP servers. {e} The file is now {}.", aside.display())
+        })?;
+        // Servers added by hand have no id yet, and sessions need one that
+        // stays.
+        if serde_json::from_str(&text).ok() != Some(crate::mcp::to_json(&servers)) {
+            self.save_mcp_servers(&servers)?;
+        }
+        Ok(servers)
+    }
+
+    pub fn save_mcp_servers(&self, servers: &[Server]) -> Result<(), String> {
+        let text = serde_json::to_string_pretty(&crate::mcp::to_json(servers)).map_err(|e| e.to_string())?;
+        write_private_file(&self.config_dir.join("mcp.json"), &text)
+    }
+
+    /// Where MCP servers' programs run.
+    pub fn mcp_dir(&self) -> PathBuf {
+        self.sessions_dir.with_file_name("mcp")
     }
 
     /// Loads every saved session, newest first. Unreadable files are skipped.
@@ -287,11 +330,27 @@ impl Store {
 
 /// Writes to a temp file and renames it, so a crash never leaves half a file.
 fn write_file(path: &Path, text: &str) -> Result<(), String> {
+    write_file_with(path, text, &mut std::fs::OpenOptions::new())
+}
+
+/// Like [`write_file`], for a file no other user may read. On Windows, the
+/// user's own folders already are private.
+fn write_private_file(path: &Path, text: &str) -> Result<(), String> {
+    let mut options = std::fs::OpenOptions::new();
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+    // An old temp file would keep its own permissions.
+    let _ = std::fs::remove_file(path.with_extension("tmp"));
+    write_file_with(path, text, &mut options)
+}
+
+fn write_file_with(path: &Path, text: &str, options: &mut std::fs::OpenOptions) -> Result<(), String> {
     if let Some(dir) = path.parent() {
         std::fs::create_dir_all(dir).map_err(|e| format!("Could not create {}: {e}", dir.display()))?;
     }
     let tmp = path.with_extension("tmp");
-    std::fs::write(&tmp, text).map_err(|e| format!("Could not write {}: {e}", tmp.display()))?;
+    let file = options.write(true).create(true).truncate(true).open(&tmp);
+    file.and_then(|mut f| std::io::Write::write_all(&mut f, text.as_bytes())).map_err(|e| format!("Could not write {}: {e}", tmp.display()))?;
     std::fs::rename(&tmp, path).map_err(|e| format!("Could not save {}: {e}", path.display()))
 }
 
@@ -319,6 +378,29 @@ mod tests {
 
         store.save_settings(&Settings { server_address: "box:1".into(), ..Settings::default() }).unwrap();
         assert_eq!(store.load_settings().server_address, "box:1");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn mcp_servers_round_trip() {
+        let dir = std::env::temp_dir().join(format!("vkllm-test-{}", Uuid::new_v4()));
+        let store = Store::at(dir.join("c"), dir.join("s"));
+        assert!(store.load_mcp_servers().unwrap().is_empty());
+        let path = dir.join("c/mcp.json");
+        std::fs::create_dir_all(dir.join("c")).unwrap();
+        std::fs::write(&path, r#"{"mcpServers": {"a": {"command": "x", "env": {"TOKEN": "t"}}}}"#).unwrap();
+        // The id it gets the first time stays.
+        let servers = store.load_mcp_servers().unwrap();
+        assert_eq!(store.load_mcp_servers().unwrap(), servers);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(std::fs::metadata(&path).unwrap().permissions().mode() & 0o777, 0o600);
+        }
+        std::fs::write(&path, "{ TOKEN").unwrap();
+        assert!(store.load_mcp_servers().is_err());
+        assert!(dir.join("c/mcp.unreadable.json").exists());
+        assert!(store.load_mcp_servers().unwrap().is_empty());
         let _ = std::fs::remove_dir_all(dir);
     }
 

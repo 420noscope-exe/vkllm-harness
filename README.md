@@ -71,6 +71,8 @@ plain Ollama server. Runs on Linux, macOS and Windows.
   with simpler queries (no filler words or version numbers, then fewer words). On for new sessions; switch it
   off per session from "+" or the session settings pane. Searches never leave the
   Sift server you set, and need no approval.
+- **MCP servers**: give the models tools from
+  [MCP](https://modelcontextprotocol.io) servers. See [below](#mcp-servers).
 - **Context meter**: between the reply box and Send, a bar shows how much of
   the model's context window the session uses (for example `12.3k / 32.8k`).
   The window size comes from the server: `/api/ps` while the model is
@@ -120,6 +122,46 @@ can follow and answer each of them.
 - Requests go to the server as they come. If the orchestrator's and the agents'
   models don't fit in its memory together, it has to swap them, which is slow;
   using one model for both avoids that.
+
+### MCP servers
+
+Add servers in Settings, then turn them on where you want them: under "+", or
+in the session or project settings. Every server is off until you do that.
+
+- **Adding**: "Add server…" takes a command that starts a program on this
+  computer, or the address of a Streamable HTTP server. "Add from clipboard"
+  reads the `{"mcpServers": …}` JSON that servers show in their instructions.
+  "Check" starts a server once and lists its tools.
+- **Folders**: `{folders}` in a command stands for the session's granted folders,
+  for example `npx -y @modelcontextprotocol/server-filesystem {folders}`.
+- **Tokens**: set them as environment variables or headers. They are kept in
+  `mcp.json`, beside `settings.json`, which only you can read on Linux and
+  macOS. A value like `${GITHUB_TOKEN}` is read from the harness's own
+  environment instead, so that the token isn't in the file.
+- **Approval**: every call shows the server, the tool and its arguments, and asks
+  first like commands do. "Always allow this tool" covers that one tool.
+  Turning off "Ask before running" covers MCP tools too.
+- **Running**: a server starts with the first message that needs it, and stops
+  when you turn it off, delete the session, close the app, or haven't used it for
+  15 minutes. The sessions of a project share their servers.
+- **Not supported yet**: signing in to a server through the browser (OAuth), the old
+  SSE transport, MCP prompts and resources, and passing pictures from
+  a tool on to the model.
+
+**What a server can reach.** The harness can't confine a program it starts:
+a server on this computer runs with your rights, so by itself it can open files
+outside the granted folders and use the network, even in a session without web
+access. Only add servers you trust. What the harness does do:
+
+- Models can't add, change or turn on servers.
+- Programs start under the same guards as commands: elevation is refused, and they
+  stop with everything they started, also when the harness is killed.
+- A model's call to a server on this computer is refused when an argument is a
+  path outside the granted folders. A path inside a longer text isn't noticed.
+- A server's program gets only a few basic environment variables (such as `PATH`
+  and `HOME`) and the ones you set, and runs in an empty folder of its own.
+- Headers are only sent to the server's own address, and over plain http only
+  within your network.
 
 ### Safety rules for tools
 
@@ -171,7 +213,8 @@ Debian/Ubuntu: `sudo apt install libxkbcommon-x11-0 libwayland-client0 libvulkan
 ## Trying it without a server
 
 `tools/mock_server.py` is a tiny fake server that lists two models and streams
-back a markdown reply. It reports a 4096-token context window, so the
+back a markdown reply. It also calls the first tool of an MCP server you turned
+on. It reports a 4096-token context window, so the
 context meter fills and auto-compact runs after a few messages:
 
 ```sh
@@ -216,10 +259,13 @@ cargo run --example context_check -- localhost:11434 gemma4:26b
 - `src/context.rs`: the context meter's count and auto-compact.
 - `src/tools.rs`: the model's tools and the folder and elevation checks.
 - `src/search.rs`: the Sift client.
+- `src/mcp.rs`: the MCP servers the user set up; `src/mcp/client.rs` runs them and
+  calls their tools.
 - `src/web.rs`: fetching pages, HTML to Markdown, the public-address check.
 - `src/selectable.rs`: session text the mouse can select.
 - `src/project.rs`: a project's settings, prompts and tools.
 - `src/app/projects.rs`: running a project's sessions, and the Projects tab.
+- `src/app/mcp.rs`: MCP servers in Settings and in sessions.
 - `src/app.rs`: Iced state, update logic and views (the binary).
 - `src/theme.rs`: colors, typefaces and the few styles that differ from iced's.
 - `src/lib.rs`: everything else, also used by `examples/live_check.rs`.

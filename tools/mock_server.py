@@ -5,6 +5,8 @@
 Serves /api/tags and a streamed /api/chat that replies with some markdown.
 Text models report a small context window (4096 tokens) and token counts,
 so the context meter fills and auto-compact runs after a few messages.
+On the first message of a turn it calls some of the tools it is offered: the
+folder tools, and the first tool of an MCP server.
 Run: python3 tools/mock_server.py [port]   (default 11434)
 """
 import base64
@@ -98,10 +100,11 @@ class Handler(BaseHTTPRequestHandler):
             elif "create_agent" in names:
                 calls = [{"function": {"name": "check_agents", "arguments": {}}}]
             else:
-                calls = [
+                calls = [] if "run_command" not in names else [
                     {"function": {"name": "list_directory", "arguments": {"path": "."}}},
                     {"function": {"name": "run_command", "arguments": {"program": "echo", "args": ["hello from", "a command"]}}},
                 ]
+            calls += [sample_call(t["function"]) for t in request["tools"] if "__" in t["function"]["name"]][:1]
             chunk = {"model": request["model"], "message": {"role": "assistant", "content": "Let me look.", "tool_calls": calls}, "done": False}
             self.wfile.write((json.dumps(chunk) + "\n").encode())
             self.wfile.write((json.dumps({"model": request["model"], "done": True, "prompt_eval_count": prompt_tokens, "eval_count": 40}) + "\n").encode())
@@ -132,6 +135,15 @@ class Handler(BaseHTTPRequestHandler):
             time.sleep(0.3)
         image = base64.b64encode(solid_png(request.get("width") or 256, request.get("height") or 256)).decode()
         self.wfile.write((json.dumps({"done": True, "image": image, "response": ""}) + "\n").encode())
+
+
+def sample_call(tool):
+    """A call to an MCP server's tool, with a simple value for each argument."""
+    samples = {"integer": 1, "number": 1, "boolean": True, "array": [], "object": {}}
+    parameters = tool["parameters"]
+    names = parameters.get("required", [])
+    arguments = {n: samples.get(str(parameters["properties"][n].get("type")), "example") for n in names}
+    return {"function": {"name": tool["name"], "arguments": arguments}}
 
 
 def solid_png(width, height):

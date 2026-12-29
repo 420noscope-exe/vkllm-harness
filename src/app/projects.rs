@@ -484,6 +484,7 @@ impl App {
         };
         let (text, needs_user) = match turn.phase {
             Phase::Streaming(_) => ("Working".into(), false),
+            Phase::Connecting(_) => ("Working (starting MCP servers)".into(), false),
             Phase::Compacting { .. } => ("Working (summarizing its session)".into(), false),
             Phase::Running(index, _, _) => (format!("Working ({})", call(index)), false),
             Phase::Approval(index) => (format!("Needs your approval ({})", call(index)), true),
@@ -829,6 +830,7 @@ impl App {
                 self.sessions.retain(|s| !sessions.contains(&s.id));
                 self.rendered.retain(|session_id, _| !sessions.contains(session_id));
                 self.projects.list.retain(|p| p.id != id);
+                self.mcp.close_scope(id);
                 self.projects.held.remove(&id);
                 self.projects.unattended.remove(&id);
                 self.projects.failures.remove(&id);
@@ -1007,7 +1009,7 @@ impl App {
                             .align_y(Alignment::Center),
                             // In full: this is what the user agrees to.
                             text(call.summary()).font(theme::MONO).size(13),
-                            approval_buttons(agent.id, true),
+                            approval_buttons(agent.id, call, true),
                         ]
                         .spacing(8),
                     )

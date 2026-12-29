@@ -19,6 +19,9 @@
 //!   gain privileges either.
 //! - On Windows, `CreateProcess` refuses programs that need elevation
 //!   instead of showing a UAC prompt.
+//!
+//! Tools of MCP servers are in `mcp.rs`, which starts its programs under the
+//! same guards.
 
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -78,7 +81,9 @@ fn as_object(value: Value) -> Value {
 /// if this is one.
 pub fn unreadable_error(call: &ToolCall) -> Option<String> {
     let args = call.function.arguments.as_object()?;
-    if let Some(Value::Object(properties)) = args.get("properties") {
+    if let Some(Value::Object(properties)) = args.get("properties")
+        && mcp_name(&call.function.name).is_none()
+    {
         // Small models (llama3.2:1b) send the tool's schema back.
         let example: serde_json::Map<String, Value> = properties.keys().map(|k| (k.clone(), json!("..."))).collect();
         return Some(format!(
@@ -145,6 +150,11 @@ fn normalize_arguments(name: &str, arguments: Value) -> Value {
     }
     if arguments.is_null() {
         arguments = json!({});
+    }
+    // The rest guesses from the harness's own tools; an MCP server's tool may
+    // really have an argument called "input" or "properties".
+    if mcp_name(name).is_some() {
+        return as_object(arguments);
     }
     // Some models wrap the arguments once more, as {"arguments": {...}} or {"parameters": {...}}.
     if let Some(obj) = arguments.as_object() {
@@ -334,7 +344,14 @@ impl ToolCall {
             "read_project_memory" => "Read project memory".into(),
             "add_to_project_memory" => format!("Add to project memory:\n{}", s("text")),
             "rewrite_project_memory" => "Rewrite project memory".into(),
-            other => format!("{other}: {args}"),
+            other => match mcp_name(other) {
+                // In full: this is what the user agrees to.
+                Some((server, tool)) => {
+                    let args = serde_json::to_string_pretty(args).unwrap_or_default();
+                    format!("MCP server {server}: {tool}\n{args}")
+                }
+                None => format!("{other}: {args}"),
+            },
         }
     }
 }
@@ -402,6 +419,15 @@ pub fn has_text_tool_calls(content: &str) -> bool {
     content.contains("<tool_call>") || content.contains("<function=") || has_gemma_markers(content)
 }
 
+/// What separates the server from the tool in the name of an MCP server's
+/// tool, like `github__search_issues`. None of the harness's own tools has it.
+pub const MCP_SEPARATOR: &str = "__";
+
+/// The server and tool in the name of an MCP server's tool.
+pub fn mcp_name(name: &str) -> Option<(&str, &str)> {
+    name.split_once(MCP_SEPARATOR).filter(|(server, tool)| !server.is_empty() && !tool.is_empty())
+}
+
 /// The tools the harness offers, by name.
 const TOOL_NAMES: &[&str] = &[
     "list_directory",
@@ -429,7 +455,18 @@ pub fn has_gemma_markers(content: &str) -> bool {
     content.contains("<|tool_response>")
         || content.contains("<|tool_call>")
         || content.contains("<|thought")
-        || TOOL_NAMES.iter().any(|name| content.contains(&format!("call:{name}{{")))
+        || find_gemma_call(content).is_some()
+}
+
+/// The first `call:name{` for a tool the harness or an MCP server offers:
+/// where it starts, and the name.
+fn find_gemma_call(content: &str) -> Option<(usize, &str)> {
+    content.match_indices("call:").find_map(|(start, marker)| {
+        let rest = &content[start + marker.len()..];
+        let name = &rest[..rest.find(|c: char| !(c.is_ascii_alphanumeric() || c == '_' || c == '-'))?];
+        let known = TOOL_NAMES.contains(&name) || mcp_name(name).is_some();
+        (known && rest[name.len()..].starts_with('{')).then_some((start, name))
+    })
 }
 
 /// Cleans a Gemma reply written without a tool template and pulls out its
@@ -453,11 +490,7 @@ pub fn parse_gemma_reply(content: &str) -> (String, Vec<ToolCall>, bool) {
     let mut text = String::new();
     let mut calls = Vec::new();
     let mut rest = head;
-    while let Some((start, name)) = TOOL_NAMES
-        .iter()
-        .filter_map(|name| rest.find(&format!("call:{name}{{")).map(|i| (i, *name)))
-        .min_by_key(|(i, _)| *i)
-    {
+    while let Some((start, name)) = find_gemma_call(rest) {
         text.push_str(&rest[..start]);
         let body = &rest[start + "call:".len() + name.len()..];
         match gemma_object(body) {
@@ -812,11 +845,17 @@ impl Sandbox {
         Self { roots: folders.iter().filter_map(|f| dunce_canonicalize(f).ok()).collect() }
     }
 
+    /// The granted folders, in canonical form.
+    pub(crate) fn roots(&self) -> &[PathBuf] {
+        &self.roots
+    }
+
     fn base(&self) -> Result<&Path, String> {
         self.roots.first().map(PathBuf::as_path).ok_or_else(|| "No folders are granted to this session.".to_string())
     }
 
-    fn inside(&self, path: &Path) -> bool {
+    /// Whether a path, already in canonical form, is in a granted folder.
+    pub(crate) fn inside(&self, path: &Path) -> bool {
         self.roots.iter().any(|root| path.starts_with(root))
     }
 
@@ -865,7 +904,7 @@ impl Sandbox {
 
 /// Canonicalizes without the `\\?\` prefix Windows adds, so paths compare
 /// and display the way users type them.
-fn dunce_canonicalize(path: &Path) -> std::io::Result<PathBuf> {
+pub(crate) fn dunce_canonicalize(path: &Path) -> std::io::Result<PathBuf> {
     let real = std::fs::canonicalize(path)?;
     #[cfg(windows)]
     {
@@ -1095,35 +1134,11 @@ enum Ending {
     Cancelled,
 }
 
-fn run_command_checked(sandbox: &Sandbox, program: &str, args: &[String], dir: &Path, limits: &Limits) -> Result<String, String> {
-    if running_elevated() {
-        return Err("Refused: the harness is running as root or administrator, so it won't run commands. Restart it as a normal user.".into());
-    }
-    check_not_elevating(program, args)?;
-    if !dir.is_dir() {
-        return Err(format!("{} is not a folder.", dir.display()));
-    }
-    // A program given as a path must also live inside the granted folders
-    // unless it is a plain name looked up on PATH.
-    let program_path = if program.contains('/') || program.contains('\\') {
-        let p = Path::new(program);
-        if p.is_relative() { sandbox.existing(program)?.to_string_lossy().into_owned() } else { program.to_string() }
-    } else {
-        program.to_string()
-    };
-    // Absolute paths in arguments must point inside the granted folders.
-    for arg in args {
-        let p = Path::new(arg);
-        if p.is_absolute() && p.exists() {
-            let real = dunce_canonicalize(p).map_err(|e| e.to_string())?;
-            if !sandbox.inside(&real) {
-                return Err(format!("Access denied: argument {arg} is outside the granted folders."));
-            }
-        }
-    }
-
-    let mut command = Command::new(&program_path);
-    command.args(args).current_dir(dir).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
+/// Sets up what every program the harness starts gets: no way to prompt for a
+/// password, a process group of its own, and on Linux no new privileges and
+/// death with the harness. The thread that spawns the command has to wait for
+/// it (see the parent-death signal below).
+pub(crate) fn guard(command: &mut Command) {
     // Nothing should be able to prompt for a password.
     command.env_remove("SUDO_ASKPASS").env_remove("SSH_ASKPASS");
     #[cfg(unix)]
@@ -1156,7 +1171,7 @@ fn run_command_checked(sandbox: &Sandbox, program: &str, args: &[String], dir: &
                 }
                 // If the harness is killed, the program dies with it. The
                 // signal fires when the spawning *thread* ends; that thread
-                // waits in run_command_checked until the command is over.
+                // waits until the program is over.
                 // It reaches only this child; the reaper (see
                 // ProcessGroup::new) covers what it starts.
                 if prctl(PR_SET_PDEATHSIG, SIGKILL, 0, 0, 0) != 0 {
@@ -1176,12 +1191,48 @@ fn run_command_checked(sandbox: &Sandbox, program: &str, args: &[String], dir: &
         const CREATE_NO_WINDOW: u32 = 0x0800_0000;
         command.creation_flags(CREATE_NO_WINDOW);
     }
+}
 
-    let mut child = command.spawn().map_err(|e| match e.raw_os_error() {
+/// Why a program didn't start.
+pub(crate) fn start_error(program: &str, error: &std::io::Error) -> String {
+    match error.raw_os_error() {
         #[cfg(windows)]
         Some(740) => format!("Refused by Windows: {program} requires administrator rights."),
-        _ => format!("Could not start {program}: {e}"),
-    })?;
+        _ => format!("Could not start {program}: {error}"),
+    }
+}
+
+fn run_command_checked(sandbox: &Sandbox, program: &str, args: &[String], dir: &Path, limits: &Limits) -> Result<String, String> {
+    if running_elevated() {
+        return Err("Refused: the harness is running as root or administrator, so it won't run commands. Restart it as a normal user.".into());
+    }
+    check_not_elevating(program, args)?;
+    if !dir.is_dir() {
+        return Err(format!("{} is not a folder.", dir.display()));
+    }
+    // A program given as a path must also live inside the granted folders
+    // unless it is a plain name looked up on PATH.
+    let program_path = if program.contains('/') || program.contains('\\') {
+        let p = Path::new(program);
+        if p.is_relative() { sandbox.existing(program)?.to_string_lossy().into_owned() } else { program.to_string() }
+    } else {
+        program.to_string()
+    };
+    // Absolute paths in arguments must point inside the granted folders.
+    for arg in args {
+        let p = Path::new(arg);
+        if p.is_absolute() && p.exists() {
+            let real = dunce_canonicalize(p).map_err(|e| e.to_string())?;
+            if !sandbox.inside(&real) {
+                return Err(format!("Access denied: argument {arg} is outside the granted folders."));
+            }
+        }
+    }
+
+    let mut command = Command::new(&program_path);
+    command.args(args).current_dir(dir).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
+    guard(&mut command);
+    let mut child = command.spawn().map_err(|e| start_error(program, &e))?;
     let mut group = ProcessGroup::new(&child);
     let _registered = Registration::new(&limits.cancel);
 
@@ -1254,7 +1305,7 @@ const TAIL_BYTES: usize = MAX_OUTPUT_BYTES - HEAD_BYTES;
 
 /// The start and end of a stream, filled by a reader thread.
 #[derive(Default)]
-struct Captured {
+pub(crate) struct Captured {
     head: Vec<u8>,
     tail: std::collections::VecDeque<u8>,
     total: usize,
@@ -1274,7 +1325,7 @@ impl Captured {
         }
     }
 
-    fn text(&self) -> String {
+    pub(crate) fn text(&self) -> String {
         let tail: Vec<u8> = self.tail.iter().copied().collect();
         let cut = self.total - self.head.len() - tail.len();
         if cut == 0 {
@@ -1291,13 +1342,13 @@ impl Captured {
 }
 
 /// A stream being read on its own thread.
-struct Capture {
-    data: std::sync::Arc<std::sync::Mutex<Captured>>,
+pub(crate) struct Capture {
+    pub(crate) data: std::sync::Arc<std::sync::Mutex<Captured>>,
     done: std::sync::mpsc::Receiver<()>,
 }
 
 impl Capture {
-    fn start(mut reader: impl Read + Send + 'static) -> Self {
+    pub(crate) fn start(mut reader: impl Read + Send + 'static) -> Self {
         let data = std::sync::Arc::new(std::sync::Mutex::new(Captured::default()));
         let (sender, done) = std::sync::mpsc::channel();
         let shared = data.clone();
@@ -1348,10 +1399,10 @@ impl Cancel {
 static RUNNING: std::sync::Mutex<Vec<(u64, Cancel)>> = std::sync::Mutex::new(Vec::new());
 static NEXT_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
-struct Registration(u64);
+pub(crate) struct Registration(u64);
 
 impl Registration {
-    fn new(cancel: &Cancel) -> Self {
+    pub(crate) fn new(cancel: &Cancel) -> Self {
         let id = NEXT_ID.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         RUNNING.lock().unwrap_or_else(|e| e.into_inner()).push((id, cancel.clone()));
         Self(id)
@@ -1378,7 +1429,7 @@ pub fn stop_all_commands(wait: Duration) {
 
 /// Everything a command started: a process group on Unix, a job object on
 /// Windows.
-struct ProcessGroup {
+pub(crate) struct ProcessGroup {
     #[cfg(unix)]
     pgid: i32,
     /// Kills the group if the harness dies without stopping it.
@@ -1406,25 +1457,25 @@ mod signals {
 
 impl ProcessGroup {
     #[cfg(unix)]
-    fn new(child: &std::process::Child) -> Self {
+    pub(crate) fn new(child: &std::process::Child) -> Self {
         let pgid = child.id() as i32;
         Self { pgid, reaper: Reaper::start(pgid) }
     }
 
     #[cfg(windows)]
-    fn new(child: &std::process::Child) -> Self {
+    pub(crate) fn new(child: &std::process::Child) -> Self {
         Self { job: windows_job::Job::for_child(child) }
     }
 
     #[cfg(not(any(unix, windows)))]
-    fn new(_child: &std::process::Child) -> Self {
+    pub(crate) fn new(_child: &std::process::Child) -> Self {
         Self {}
     }
 
     /// Stops the command and everything it started, then reaps it. Returns
     /// true if anything was still running.
     #[cfg(unix)]
-    fn stop(&mut self, child: &mut std::process::Child) -> bool {
+    pub(crate) fn stop(&mut self, child: &mut std::process::Child) -> bool {
         let leftovers = self.stop_group(child);
         if let Some(reaper) = self.reaper.take() {
             reaper.dismiss();
@@ -1458,7 +1509,7 @@ impl ProcessGroup {
     }
 
     #[cfg(windows)]
-    fn stop(&mut self, child: &mut std::process::Child) -> bool {
+    pub(crate) fn stop(&mut self, child: &mut std::process::Child) -> bool {
         let running = child.try_wait().ok().flatten().is_none();
         let leftovers = match &self.job {
             Some(job) => {
@@ -1476,7 +1527,7 @@ impl ProcessGroup {
     }
 
     #[cfg(not(any(unix, windows)))]
-    fn stop(&mut self, child: &mut std::process::Child) -> bool {
+    pub(crate) fn stop(&mut self, child: &mut std::process::Child) -> bool {
         let running = child.try_wait().ok().flatten().is_none();
         let _ = child.kill();
         let _ = child.wait();

@@ -9,6 +9,7 @@
 //! below on top of the usual ones. When an agent finishes, its last reply is
 //! sent to the orchestrator; the app does that, not the model.
 
+use crate::mcp::AllowedTool;
 use crate::store::Session;
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
@@ -43,6 +44,10 @@ pub struct Project {
     pub web_access: bool,
     #[serde(default = "yes")]
     pub search_access: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub mcp_servers: Vec<Uuid>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub mcp_allowed: Vec<AllowedTool>,
 }
 
 fn yes() -> bool {
@@ -81,6 +86,8 @@ impl Project {
             ask_before_running: true,
             web_access: false,
             search_access: true,
+            mcp_servers: Vec::new(),
+            mcp_allowed: Vec::new(),
         };
         session.project = Some(Link { project: project.id, role: Role::Orchestrator });
         project.apply_to(&mut session);
@@ -110,6 +117,8 @@ impl Project {
         session.ask_before_running = self.ask_before_running;
         session.web_access = self.web_access;
         session.search_access = self.search_access;
+        session.mcp_servers = self.mcp_servers.clone();
+        session.mcp_allowed = self.mcp_allowed.clone();
     }
 
     /// Takes over folders and permissions changed in one of its sessions.
@@ -118,6 +127,8 @@ impl Project {
         self.ask_before_running = session.ask_before_running;
         self.web_access = session.web_access;
         self.search_access = session.search_access;
+        self.mcp_servers = session.mcp_servers.clone();
+        self.mcp_allowed = session.mcp_allowed.clone();
         self.updated = Utc::now();
     }
 }
@@ -292,11 +303,13 @@ mod tests {
         assert_eq!(project.name, "Game");
 
         orchestrator.web_access = true;
+        orchestrator.mcp_servers.push(Uuid::new_v4());
         orchestrator.allowed_folders.push("/tmp/game".into());
         project.take_access_from(&orchestrator);
         project.agent_model = "other".into();
         project.apply_to(&mut agent);
         assert!(agent.web_access);
+        assert_eq!(agent.mcp_servers, orchestrator.mcp_servers);
         assert_eq!(agent.allowed_folders.len(), 1);
         assert_eq!(agent.model, "other");
     }

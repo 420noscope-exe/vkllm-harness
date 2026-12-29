@@ -22,6 +22,9 @@ use uuid::Uuid;
 use crate::composer::composer;
 use iced::widget::text_editor;
 
+mod mcp;
+#[cfg(test)]
+mod mcp_tests;
 mod projects;
 #[cfg(test)]
 mod project_tests;
@@ -134,6 +137,8 @@ struct Turn {
     seen: HashSet<(String, String)>,
     /// Rounds in a row that got nowhere.
     stuck: u32,
+    /// The session's MCP servers were started for this turn.
+    mcp_ready: bool,
 }
 
 /// How many rounds in a row may get nowhere before the turn is stopped. This
@@ -152,6 +157,7 @@ impl Turn {
             compacted: false,
             seen: HashSet::new(),
             stuck: 0,
+            mcp_ready: false,
         }
     }
 }
@@ -167,6 +173,8 @@ enum Phase {
     /// The model is summarizing older messages; the handle stops it. With
     /// `reply`, a reply is requested once the summary is in.
     Compacting { handle: task::Handle, reply: bool },
+    /// Starting the session's MCP servers; the handle stops it.
+    Connecting(task::Handle),
 }
 
 pub struct App {
@@ -198,6 +206,7 @@ pub struct App {
     turns: HashMap<Uuid, Turn>,
     last_run: u64,
     projects: projects::State,
+    mcp: mcp::State,
     show_session_settings: bool,
     /// Folders picked on the new session view, granted when it starts.
     pending_folders: Vec<PathBuf>,
@@ -284,6 +293,7 @@ pub enum Message {
     Compacted(Uuid, u64, usize, Result<String, String>),
     ToggleSummary,
     Project(projects::Event),
+    Mcp(mcp::Event),
 }
 
 impl App {
@@ -295,6 +305,7 @@ impl App {
         let settings = store.load_settings();
         let mut sessions = store.load_sessions();
         let projects = projects::State::load(&store, &mut sessions);
+        let (mcp, error) = mcp::State::load(&store);
         let client = Client::new(&settings.server_address);
         let app = Self {
             address_draft: settings.server_address.clone(),
@@ -320,6 +331,7 @@ impl App {
             turns: HashMap::new(),
             last_run: 0,
             projects,
+            mcp,
             show_session_settings: false,
             pending_folders: Vec::new(),
             pending_web: false,
@@ -328,7 +340,7 @@ impl App {
             fetching_url: false,
             context_lengths: HashMap::new(),
             show_summary: false,
-            error: None,
+            error,
         };
         // Files passed on the command line (or via "Open with") start out
         // attached to the first message.
@@ -462,10 +474,17 @@ impl App {
     }
 
     /// Streams one assistant reply into a new, empty message. Tools are
-    /// offered only when the session has granted folders, web access or a project.
-    /// Messages that came in meanwhile are added first.
+    /// offered only when the session has granted folders, web access, MCP
+    /// servers or a project. Messages that came in meanwhile are added first.
     fn start_round(&mut self, id: Uuid) -> Task<Message> {
         self.take_inbox(id);
+        let uses_tools = self.session(id).is_some_and(|s| self.model_kind(&s.model) != ModelKind::Image);
+        if uses_tools
+            && self.turns.get(&id).is_some_and(|t| !t.mcp_ready)
+            && let Some(task) = self.prepare_mcp(id)
+        {
+            return task;
+        }
         let Some(session) = self.session(id) else {
             self.turns.remove(&id);
             return Task::none();
@@ -503,6 +522,7 @@ impl App {
                     tools::definitions(abilities),
                 )
             });
+            let tools = self.with_mcp_tools(session, tools);
             let tools = self.with_project_tools(session, tools);
             Box::pin(self.client.stream_reply(model, history, tools))
         };
@@ -609,7 +629,8 @@ impl App {
             }
             return self.start_round(id);
         };
-        let offered = tools::is_offered(&call.function.name, abilities(session)) || is_project_tool(session, &call);
+        let offered = tools::is_offered(&call.function.name, abilities(session)) || is_project_tool(session, &call)
+            || self.mcp_tool(session, &call.function.name).is_some();
         if !offered {
             let name = call.function.name.clone();
             return self.tool_done(id, index, format!("Error: The {name} tool isn't available in this session."));
@@ -618,7 +639,7 @@ impl App {
         if let Some(error) = tools::unreadable_error(&call) {
             return self.tool_done(id, index, error);
         }
-        if call.needs_approval() && session.ask_before_running {
+        if self.must_ask(session, &call) {
             if let Some(turn) = self.turns.get_mut(&id) {
                 turn.phase = Phase::Approval(index);
             }
@@ -660,6 +681,9 @@ impl App {
         if self.session(id).is_some_and(|s| is_project_tool(s, &call)) {
             let (output, task) = self.run_project_tool(id, &call);
             return Task::batch([task, self.tool_done(id, index, output)]);
+        }
+        if let Some(task) = self.run_mcp_tool(id, index, &call) {
+            return task;
         }
         let run = self.next_run();
         if let Some(turn) = self.turns.get_mut(&id) {
@@ -754,7 +778,7 @@ impl App {
         let Some(session) = self.session_mut(id) else {
             return;
         };
-        let tools_on = abilities(session).any() || session.project.is_some();
+        let tools_on = abilities(session).any() || session.project.is_some() || !session.mcp_servers.is_empty();
         let Some(last) = session.messages.last_mut() else {
             return;
         };
@@ -811,7 +835,7 @@ impl App {
             return;
         };
         match &turn.phase {
-            Phase::Streaming(handle) => handle.abort(),
+            Phase::Streaming(handle) | Phase::Connecting(handle) => handle.abort(),
             Phase::Running(_, handle, cancel) => {
                 handle.abort();
                 // Stops the command and everything it started.
@@ -1006,6 +1030,7 @@ impl App {
                 session.allowed_folders = std::mem::take(&mut self.pending_folders);
                 session.web_access = std::mem::take(&mut self.pending_web);
                 session.search_access = std::mem::replace(&mut self.pending_search, true);
+                session.mcp_servers = std::mem::take(&mut self.mcp.pending);
                 let id = session.id;
                 self.sessions.insert(0, session);
                 self.rendered.insert(id, Vec::new());
@@ -1198,13 +1223,15 @@ impl App {
                 let Some((assistant, index)) = self.awaiting_approval(id) else {
                     return Task::none();
                 };
+                let call = self.session(id).and_then(|s| s.messages.get(assistant)).and_then(|m| m.tool_calls.get(index)).cloned();
                 if always {
-                    self.edit_access(id, |s| s.ask_before_running = false);
+                    if !call.as_ref().is_some_and(|c| self.always_allow_mcp(id, c)) {
+                        self.edit_access(id, |s| s.ask_before_running = false);
+                    }
                     if self.session(id).is_some_and(|s| s.project.is_some()) {
                         return self.run_waiting_tools(id);
                     }
                 }
-                let call = self.session(id).and_then(|s| s.messages.get(assistant)).and_then(|m| m.tool_calls.get(index)).cloned();
                 match call {
                     Some(call) => self.run_tool(id, index, call),
                     None => self.next_tool(id, index + 1),
@@ -1310,6 +1337,7 @@ impl App {
                     self.error = Some(format!("Could not delete session: {e}"));
                     return Task::none();
                 }
+                self.mcp.close_scope(id);
                 self.sessions.retain(|s| s.id != id);
                 self.rendered.remove(&id);
                 self.screen = Screen::NewSession;
@@ -1317,6 +1345,7 @@ impl App {
             }
             Message::CloseRequested => {
                 self.stop_all_turns();
+                self.mcp.manager.close_all();
                 tools::stop_all_commands(std::time::Duration::from_secs(5));
                 iced::exit()
             }
@@ -1428,6 +1457,7 @@ impl App {
                 Task::none()
             }
             Message::Project(event) => self.update_project(event),
+            Message::Mcp(event) => self.update_mcp(event),
             Message::WebAccessToggled(on) => {
                 match self.open_session() {
                     Some(id) => self.edit_access(id, |s| s.web_access = on),
@@ -1692,6 +1722,22 @@ impl App {
                 )
                 .close_on_click(false),
             );
+            for server in &self.mcp.servers {
+                let id = server.id;
+                let on = open.map_or(&self.mcp.pending, |s| &s.mcp_servers).contains(&id);
+                items.push(
+                    Item::new(
+                        container(
+                            checkbox(on)
+                                .label(format!("MCP server: {}", server.name))
+                                .on_toggle(move |on| Message::Mcp(mcp::Event::Toggled(id, on)))
+                                .text_size(14),
+                        )
+                        .padding([6, 10]),
+                    )
+                    .close_on_click(false),
+                );
+            }
         }
         let menu = Menu::new(items)
         .width(270)
@@ -1955,6 +2001,10 @@ impl App {
             );
         }
 
+        if self.turns.get(&id).is_some_and(|t| matches!(t.phase, Phase::Connecting(_))) {
+            messages = messages.push(text("Starting the MCP servers…").style(text::secondary));
+        }
+
         messages.into()
     }
 
@@ -2079,11 +2129,17 @@ impl App {
         container(
             column![
                 text("Session settings").size(18),
-                text("Model").size(13),
-                pick_list(models, current, move |m: ModelInfo| Message::SessionModelSelected(id, m.name)).width(Fill),
-                image_settings,
-                folder_settings,
-                space().height(Fill),
+                scrollable(
+                    column![
+                        text("Model").size(13),
+                        pick_list(models, current, move |m: ModelInfo| Message::SessionModelSelected(id, m.name)).width(Fill),
+                        image_settings,
+                        folder_settings,
+                    ]
+                    .spacing(10),
+                )
+                .spacing(6)
+                .height(Fill),
                 button(text("Delete session").width(Fill))
                     .style(button::danger)
                     .width(Fill)
@@ -2135,8 +2191,9 @@ impl App {
             button(text("Add folder…").size(13))
                 .style(button::secondary)
                 .on_press(Message::AddFolderClicked(id)),
+            self.view_mcp_access(session),
             checkbox(session.ask_before_running)
-                .label("Ask before running commands, writing files or fetching pages")
+                .label("Ask before running commands, writing files, fetching pages or using MCP tools")
                 .on_toggle(move |ask| Message::AskBeforeRunning(id, ask))
                 .text_size(13),
         ]
@@ -2214,6 +2271,8 @@ impl App {
             ]
             .spacing(8),
             rule::horizontal(1),
+            self.view_mcp_settings(),
+            rule::horizontal(1),
             text("About"),
             text(LEGAL_NOTICE).size(13).style(text::secondary),
             button(if self.show_license { "Hide license" } else { "Show license" })
@@ -2285,13 +2344,14 @@ fn tool_call_card(id: Uuid, call: &ToolCall, waiting: bool, running: bool, in_pr
         card = card.push(text("Running…").size(12).style(text::secondary));
     }
     if waiting {
-        card = card.push(approval_buttons(id, in_project));
+        card = card.push(approval_buttons(id, call, in_project));
     }
     container(card).padding([8, 12]).width(Fill).style(container::bordered_box).into()
 }
 
-fn approval_buttons<'a>(id: Uuid, in_project: bool) -> Element<'a, Message> {
-    let always = if in_project { "Always allow in this project" } else { "Always allow in this session" };
+fn approval_buttons<'a>(id: Uuid, call: &ToolCall, in_project: bool) -> Element<'a, Message> {
+    let what = if tools::mcp_name(&call.function.name).is_some() { "Always allow this tool" } else { "Always allow" };
+    let always = format!("{what} in this {}", if in_project { "project" } else { "session" });
     row![
         button(text("Allow").size(13)).on_press(Message::ApproveTool { id, always: false }),
         button(text(always).size(13))
